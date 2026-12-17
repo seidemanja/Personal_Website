@@ -9,6 +9,7 @@ import PersonalWebsiteProjectPage from './pages/PersonalWebsiteProjectPage.jsx';
 import ResumeLayout from './pages/ResumeLayout.jsx';
 import ResumePage from './pages/ResumePage.jsx';
 import SelectedProjectsPage from './pages/SelectedProjectsPage.jsx';
+import StockTrackerPage from './pages/StockTrackerPage.jsx';
 import TwitterProjectPage from './pages/TwitterProjectPage.jsx';
 import useSiteAnalytics from './hooks/useSiteAnalytics.js';
 
@@ -57,6 +58,7 @@ function App() {
           path="/projects/twitter-automation"
           element={<TwitterProjectPage />}
         />
+        <Route path="/sx-5858b3a31a" element={<StockTrackerPage />} />
         <Route path="*" element={<HomePage />} />
       </Routes>
 

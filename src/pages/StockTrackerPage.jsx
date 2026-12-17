@@ -1,0 +1,801 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { X } from 'lucide-react';
+import styles from './StockTrackerPage.module.css';
+
+const LISTS_STORAGE_KEY = 'stocksApp.lists.v1';
+
+const STATUS_LABELS = {
+  'pre-market': { label: 'Pre-Market', className: 'statusPre' },
+  open: { label: 'Market Open', className: 'statusOpen' },
+  'after-hours': { label: 'After-Hours', className: 'statusPost' },
+  closed: { label: 'Closed', className: 'statusClosed' },
+};
+
+function readLists() {
+  try {
+    const raw = window.localStorage.getItem(LISTS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLists(lists) {
+  try {
+    window.localStorage.setItem(LISTS_STORAGE_KEY, JSON.stringify(lists));
+  } catch {
+    // Storage unavailable (private browsing, quota, etc.) - lists just won't persist.
+  }
+}
+
+function formatPrice(value, currency) {
+  if (typeof value !== 'number') {
+    return '—';
+  }
+  const prefix = currency === 'USD' || !currency ? '$' : '';
+  return `${prefix}${value.toFixed(2)}`;
+}
+
+function formatPercent(value) {
+  if (typeof value !== 'number') {
+    return '—';
+  }
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${value.toFixed(2)}%`;
+}
+
+function percentClassName(value) {
+  if (typeof value !== 'number') {
+    return '';
+  }
+  return value > 0 ? styles.positive : value < 0 ? styles.negative : '';
+}
+
+async function callStocksApi(path, options = {}) {
+  const response = await fetch(path, { ...options, credentials: 'same-origin' });
+  const body = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const error = new Error(body?.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+
+  return body;
+}
+
+function PasscodeGate({ onLoggedIn }) {
+  const [value, setValue] = useState('');
+  const [error, setError] = useState('');
+  const [checking, setChecking] = useState(false);
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    setChecking(true);
+    setError('');
+
+    try {
+      await callStocksApi('/api/stocks-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: trimmed }),
+      });
+      onLoggedIn();
+    } catch (err) {
+      setError(
+        err?.status === 401
+          ? 'Incorrect passcode.'
+          : 'Could not log in right now. Try again.',
+      );
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <div className={styles.pinGate}>
+      <form className={styles.pinForm} onSubmit={handleSubmit}>
+        <label htmlFor="stocks-passcode">Enter passcode</label>
+        <input
+          id="stocks-passcode"
+          type="password"
+          inputMode="numeric"
+          autoComplete="off"
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+          autoFocus
+        />
+        <button type="submit" disabled={checking || !value.trim()}>
+          {checking ? 'Checking…' : 'Log in'}
+        </button>
+        {error ? <p className={styles.pinError}>{error}</p> : null}
+        <p className={styles.muted}>
+          This device will stay logged in until you tap Lock.
+        </p>
+      </form>
+    </div>
+  );
+}
+
+function IntradayChart({ points, previousClose }) {
+  const width = 600;
+  const height = 220;
+  const padding = { top: 16, right: 12, bottom: 16, left: 48 };
+
+  if (!points || points.length < 2) {
+    return <div className={styles.chartEmpty}>No chart data yet today.</div>;
+  }
+
+  const prices = points.map((point) => point.price);
+  if (typeof previousClose === 'number') {
+    prices.push(previousClose);
+  }
+  const minPrice = Math.min(...prices);
+  const maxPrice = Math.max(...prices);
+  const span = Math.max(maxPrice - minPrice, maxPrice * 0.002 || 0.5);
+  const yFor = (price) => {
+    const ratio = (price - minPrice) / span;
+    return padding.top + (1 - ratio) * (height - padding.top - padding.bottom);
+  };
+  const xFor = (index) =>
+    padding.left +
+    (index / (points.length - 1)) * (width - padding.left - padding.right);
+
+  const segments = [];
+  let current = { session: points[0].session, points: [points[0]] };
+  for (let i = 1; i < points.length; i += 1) {
+    const point = points[i];
+    if (point.session !== current.session) {
+      segments.push(current);
+      current = { session: point.session, points: [points[i - 1], point] };
+    } else {
+      current.points.push(point);
+    }
+  }
+  segments.push(current);
+
+  const colorFor = (session) =>
+    session === 'pre' ? '#f59e0b' : session === 'post' ? '#7c3aed' : '#1d4ed8';
+
+  return (
+    <div className={styles.chartWrap}>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className={styles.chartSvg}
+        role="img"
+        aria-label="Intraday price trajectory, pre-market, regular session, and after-hours"
+      >
+        {typeof previousClose === 'number' ? (
+          <>
+            <line
+              x1={padding.left}
+              x2={width - padding.right}
+              y1={yFor(previousClose)}
+              y2={yFor(previousClose)}
+              stroke="#9ca3af"
+              strokeDasharray="4 4"
+              strokeWidth="1"
+            />
+            <text
+              x={padding.left}
+              y={yFor(previousClose) - 4}
+              className={styles.chartRefLabel}
+            >
+              Prev Close {formatPrice(previousClose)}
+            </text>
+          </>
+        ) : null}
+        {segments.map((segment, index) => {
+          const path = segment.points
+            .map((point, pointIndex) => {
+              const pointGlobalIndex = points.indexOf(point);
+              const command = pointIndex === 0 ? 'M' : 'L';
+              return `${command}${xFor(pointGlobalIndex)},${yFor(point.price)}`;
+            })
+            .join(' ');
+          return (
+            <path
+              // eslint-disable-next-line react/no-array-index-key
+              key={`${segment.session}-${index}`}
+              d={path}
+              fill="none"
+              stroke={colorFor(segment.session)}
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          );
+        })}
+      </svg>
+      <div className={styles.chartLegend}>
+        <span className={styles.legendItem}>
+          <i style={{ background: colorFor('pre') }} /> Pre-Market
+        </span>
+        <span className={styles.legendItem}>
+          <i style={{ background: colorFor('regular') }} /> Regular Session
+        </span>
+        <span className={styles.legendItem}>
+          <i style={{ background: colorFor('post') }} /> After-Hours
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
+  const [quote, setQuote] = useState(null);
+  const [quoteError, setQuoteError] = useState('');
+  const [loadingQuote, setLoadingQuote] = useState(true);
+  const [chartPoints, setChartPoints] = useState(null);
+  const [chartMeta, setChartMeta] = useState(null);
+  const [newListName, setNewListName] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingQuote(true);
+    setQuoteError('');
+    setQuote(null);
+    setChartPoints(null);
+    setChartMeta(null);
+
+    callStocksApi(`/api/stocks-quote?symbols=${encodeURIComponent(symbol)}`)
+      .then((body) => {
+        if (cancelled) return;
+        const result = body?.quotes?.[0];
+        if (!result || result.error) {
+          setQuoteError('Symbol not found.');
+        } else {
+          setQuote(result);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setQuoteError(err.message || 'Lookup failed.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingQuote(false);
+      });
+
+    callStocksApi(`/api/stocks-chart?symbol=${encodeURIComponent(symbol)}`)
+      .then((body) => {
+        if (cancelled) return;
+        setChartPoints(body?.points || []);
+        setChartMeta(body);
+      })
+      .catch(() => {
+        if (!cancelled) setChartPoints([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol]);
+
+  const status = quote ? STATUS_LABELS[quote.status] : null;
+  const listsContainingSymbol = useMemo(
+    () => new Set(lists.filter((list) => list.symbols.includes(symbol)).map((l) => l.id)),
+    [lists, symbol],
+  );
+
+  return (
+    <div className={styles.overlay} role="dialog" aria-label={`${symbol} details`}>
+      <div className={styles.overlayCard}>
+        <button type="button" className={styles.closeButton} onClick={onClose} aria-label="Close">
+          <X size={18} />
+        </button>
+
+        {loadingQuote ? <p className={styles.muted}>Loading {symbol}…</p> : null}
+        {quoteError ? <p className={styles.pinError}>{quoteError}</p> : null}
+
+        {quote ? (
+          <>
+            <div className={styles.detailHeader}>
+              <div>
+                <h2>{quote.symbol}</h2>
+                <p className={styles.muted}>
+                  {quote.name}
+                  {quote.exchange ? ` · ${quote.exchange}` : ''}
+                </p>
+              </div>
+              {status ? (
+                <span className={`${styles.statusPill} ${styles[status.className]}`}>
+                  {status.label}
+                </span>
+              ) : null}
+            </div>
+
+            <div className={styles.livePriceRow}>
+              <span className={styles.livePrice}>
+                {formatPrice(quote.livePrice, quote.currency)}
+              </span>
+              <span className={percentClassName(quote.regularMarketChangePercent)}>
+                {formatPercent(quote.regularMarketChangePercent)} today
+              </span>
+            </div>
+
+            <div className={styles.statGrid}>
+              <div>
+                <span className={styles.statLabel}>Prev Close</span>
+                <span>{formatPrice(quote.previousClose, quote.currency)}</span>
+              </div>
+              <div>
+                <span className={styles.statLabel}>Regular Price</span>
+                <span>{formatPrice(quote.regularMarketPrice, quote.currency)}</span>
+              </div>
+              <div>
+                <span className={styles.statLabel}>Pre-Market</span>
+                <span>
+                  {formatPrice(quote.preMarketPrice, quote.currency)}{' '}
+                  <small className={percentClassName(quote.preMarketChangePercent)}>
+                    {formatPercent(quote.preMarketChangePercent)}
+                  </small>
+                </span>
+              </div>
+              <div>
+                <span className={styles.statLabel}>After-Hours</span>
+                <span>
+                  {formatPrice(quote.postMarketPrice, quote.currency)}{' '}
+                  <small className={percentClassName(quote.postMarketChangePercent)}>
+                    {formatPercent(quote.postMarketChangePercent)}
+                  </small>
+                </span>
+              </div>
+              <div>
+                <span className={styles.statLabel}>P/E (trailing)</span>
+                <span>
+                  {typeof quote.trailingPE === 'number' ? quote.trailingPE.toFixed(2) : '—'}
+                </span>
+              </div>
+              <div>
+                <span className={styles.statLabel}>Dividend Yield</span>
+                <span>
+                  {typeof quote.dividendYieldPercent === 'number'
+                    ? `${quote.dividendYieldPercent.toFixed(2)}%`
+                    : '—'}
+                </span>
+              </div>
+            </div>
+
+            {chartPoints ? (
+              <IntradayChart
+                points={chartPoints}
+                previousClose={chartMeta?.previousClose ?? quote.previousClose}
+              />
+            ) : (
+              <p className={styles.muted}>Loading chart…</p>
+            )}
+
+            <div className={styles.saveSection}>
+              <span className={styles.statLabel}>Save to a list</span>
+              <div className={styles.listChips}>
+                {lists.map((list) => (
+                  <button
+                    type="button"
+                    key={list.id}
+                    className={`${styles.listChip} ${
+                      listsContainingSymbol.has(list.id) ? styles.listChipActive : ''
+                    }`}
+                    onClick={() => onSaveToggle(list.id, symbol)}
+                  >
+                    {listsContainingSymbol.has(list.id) ? '✓ ' : ''}
+                    {list.name}
+                  </button>
+                ))}
+              </div>
+              <form
+                className={styles.newListForm}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const name = newListName.trim();
+                  if (!name) return;
+                  onNewList(name, symbol);
+                  setNewListName('');
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder="New list name"
+                  value={newListName}
+                  onChange={(event) => setNewListName(event.target.value)}
+                />
+                <button type="submit" disabled={!newListName.trim()}>
+                  + Create &amp; save
+                </button>
+              </form>
+            </div>
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function ListsOverview({ lists, onOpen, onCreate }) {
+  const [name, setName] = useState('');
+
+  return (
+    <div className={styles.section}>
+      <form
+        className={styles.newListForm}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const trimmed = name.trim();
+          if (!trimmed) return;
+          onCreate(trimmed);
+          setName('');
+        }}
+      >
+        <input
+          type="text"
+          placeholder="New list name"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+        <button type="submit" disabled={!name.trim()}>
+          + New list
+        </button>
+      </form>
+
+      {lists.length === 0 ? (
+        <p className={styles.muted}>No lists yet. Create one above, or save a stock to a new list from Lookup.</p>
+      ) : (
+        <div className={styles.listChips}>
+          {lists.map((list) => (
+            <button
+              type="button"
+              key={list.id}
+              className={styles.listChip}
+              onClick={() => onOpen(list.id)}
+            >
+              {list.name} ({list.symbols.length})
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, onAddSymbol }) {
+  const [quotes, setQuotes] = useState({});
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [addValue, setAddValue] = useState('');
+  const refreshTimer = useRef(null);
+
+  const refresh = useCallback(() => {
+    if (!list.symbols.length) {
+      setQuotes({});
+      return;
+    }
+
+    setLoading(true);
+    setError('');
+
+    callStocksApi(
+      `/api/stocks-quote?symbols=${encodeURIComponent(list.symbols.join(','))}`,
+    )
+      .then((body) => {
+        const next = {};
+        (body?.quotes || []).forEach((item) => {
+          next[item.symbol] = item;
+        });
+        setQuotes(next);
+      })
+      .catch((err) => setError(err.message || 'Could not refresh list.'))
+      .finally(() => setLoading(false));
+  }, [list.symbols]);
+
+  useEffect(() => {
+    refresh();
+    refreshTimer.current = window.setInterval(refresh, 30000);
+    return () => window.clearInterval(refreshTimer.current);
+  }, [refresh]);
+
+  return (
+    <div className={styles.section}>
+      <div className={styles.listDetailHeader}>
+        <button type="button" className={styles.linkButton} onClick={onBack}>
+          ← All lists
+        </button>
+        <h2>{list.name}</h2>
+        <button type="button" className={styles.linkButton} onClick={refresh} disabled={loading}>
+          {loading ? 'Refreshing…' : 'Refresh'}
+        </button>
+      </div>
+
+      <form
+        className={styles.newListForm}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const symbol = addValue.trim().toUpperCase();
+          if (!symbol) return;
+          onAddSymbol(symbol);
+          setAddValue('');
+        }}
+      >
+        <input
+          type="text"
+          placeholder="Add symbol (e.g. MSFT)"
+          value={addValue}
+          onChange={(event) => setAddValue(event.target.value)}
+        />
+        <button type="submit" disabled={!addValue.trim()}>
+          + Add
+        </button>
+      </form>
+
+      {error ? <p className={styles.pinError}>{error}</p> : null}
+
+      {list.symbols.length === 0 ? (
+        <p className={styles.muted}>No symbols in this list yet.</p>
+      ) : (
+        <div className={styles.tableWrap}>
+          <table className={styles.table}>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Price</th>
+                <th>Today</th>
+                <th>Pre-Mkt</th>
+                <th>After-Hrs</th>
+                <th>Prev Close</th>
+                <th>P/E</th>
+                <th>Div Yld</th>
+                <th aria-label="Remove" />
+              </tr>
+            </thead>
+            <tbody>
+              {list.symbols.map((symbol) => {
+                const quote = quotes[symbol];
+                const status = quote ? STATUS_LABELS[quote.status] : null;
+                return (
+                  <tr key={symbol}>
+                    <td>
+                      <button
+                        type="button"
+                        className={styles.linkButton}
+                        onClick={() => onOpenSymbol(symbol)}
+                      >
+                        {symbol}
+                      </button>
+                      {status ? (
+                        <span className={`${styles.statusDotLabel} ${styles[status.className]}`}>
+                          {status.label}
+                        </span>
+                      ) : null}
+                    </td>
+                    <td>{quote ? formatPrice(quote.livePrice, quote.currency) : '…'}</td>
+                    <td className={quote ? percentClassName(quote.regularMarketChangePercent) : ''}>
+                      {quote ? formatPercent(quote.regularMarketChangePercent) : '…'}
+                    </td>
+                    <td className={quote ? percentClassName(quote.preMarketChangePercent) : ''}>
+                      {quote && typeof quote.preMarketPrice === 'number'
+                        ? `${formatPrice(quote.preMarketPrice, quote.currency)} (${formatPercent(
+                            quote.preMarketChangePercent,
+                          )})`
+                        : '—'}
+                    </td>
+                    <td className={quote ? percentClassName(quote.postMarketChangePercent) : ''}>
+                      {quote && typeof quote.postMarketPrice === 'number'
+                        ? `${formatPrice(quote.postMarketPrice, quote.currency)} (${formatPercent(
+                            quote.postMarketChangePercent,
+                          )})`
+                        : '—'}
+                    </td>
+                    <td>{quote ? formatPrice(quote.previousClose, quote.currency) : '…'}</td>
+                    <td>
+                      {quote && typeof quote.trailingPE === 'number'
+                        ? quote.trailingPE.toFixed(2)
+                        : '—'}
+                    </td>
+                    <td>
+                      {quote && typeof quote.dividendYieldPercent === 'number'
+                        ? `${quote.dividendYieldPercent.toFixed(2)}%`
+                        : '—'}
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className={styles.removeButton}
+                        onClick={() => onRemoveSymbol(symbol)}
+                        aria-label={`Remove ${symbol}`}
+                      >
+                        ✕
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <button type="button" className={styles.dangerLink} onClick={onDeleteList}>
+        Delete this list
+      </button>
+    </div>
+  );
+}
+
+export default function StockTrackerPage() {
+  const [authState, setAuthState] = useState('checking');
+  const [tab, setTab] = useState('lookup');
+  const [searchInput, setSearchInput] = useState('');
+  const [focusedSymbol, setFocusedSymbol] = useState(null);
+  const [lists, setLists] = useState(() => readLists());
+  const [activeListId, setActiveListId] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    callStocksApi('/api/stocks-session')
+      .then((body) => {
+        if (!cancelled) setAuthState(body?.authenticated ? 'in' : 'out');
+      })
+      .catch(() => {
+        if (!cancelled) setAuthState('out');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const previousTitle = document.title;
+    document.title = 'Stocks';
+    const meta = document.createElement('meta');
+    meta.name = 'robots';
+    meta.content = 'noindex, nofollow';
+    document.head.appendChild(meta);
+    return () => {
+      document.title = previousTitle;
+      document.head.removeChild(meta);
+    };
+  }, []);
+
+  useEffect(() => {
+    writeLists(lists);
+  }, [lists]);
+
+  const handleLookup = (event) => {
+    event.preventDefault();
+    const symbol = searchInput.trim().toUpperCase();
+    if (!symbol) return;
+    setFocusedSymbol(symbol);
+  };
+
+  const toggleSymbolInList = (listId, symbol) => {
+    setLists((previous) =>
+      previous.map((list) => {
+        if (list.id !== listId) return list;
+        const has = list.symbols.includes(symbol);
+        return {
+          ...list,
+          symbols: has
+            ? list.symbols.filter((item) => item !== symbol)
+            : [...list.symbols, symbol],
+        };
+      }),
+    );
+  };
+
+  const createListWithSymbol = (name, symbol) => {
+    const id = `list-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setLists((previous) => [
+      ...previous,
+      { id, name, symbols: symbol ? [symbol] : [] },
+    ]);
+    return id;
+  };
+
+  const activeList = lists.find((list) => list.id === activeListId) || null;
+
+  const wrappedDetailProps = {
+    lists,
+    onSaveToggle: toggleSymbolInList,
+    onNewList: (name, symbol) => createListWithSymbol(name, symbol),
+    onClose: () => setFocusedSymbol(null),
+  };
+
+  if (authState === 'checking') {
+    return <div className={styles.page} />;
+  }
+
+  if (authState === 'out') {
+    return (
+      <div className={styles.page}>
+        <PasscodeGate onLoggedIn={() => setAuthState('in')} />
+      </div>
+    );
+  }
+
+  return (
+    <div className={styles.page}>
+      <header className={styles.header}>
+        <h1>Stocks</h1>
+        <button
+          type="button"
+          className={styles.linkButton}
+          onClick={() => {
+            callStocksApi('/api/stocks-logout', { method: 'POST' }).finally(() =>
+              setAuthState('out'),
+            );
+          }}
+        >
+          Lock
+        </button>
+      </header>
+
+      <nav className={styles.tabs}>
+        <button
+          type="button"
+          className={tab === 'lookup' ? styles.tabActive : styles.tab}
+          onClick={() => setTab('lookup')}
+        >
+          Lookup
+        </button>
+        <button
+          type="button"
+          className={tab === 'lists' ? styles.tabActive : styles.tab}
+          onClick={() => {
+            setTab('lists');
+            setActiveListId(null);
+          }}
+        >
+          My Lists
+        </button>
+      </nav>
+
+      {tab === 'lookup' ? (
+        <div className={styles.section}>
+          <form className={styles.searchForm} onSubmit={handleLookup}>
+            <input
+              type="text"
+              placeholder="Ticker symbol, e.g. AAPL"
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
+              autoCapitalize="characters"
+            />
+            <button type="submit">Look up</button>
+          </form>
+        </div>
+      ) : null}
+
+      {tab === 'lists' && !activeList ? (
+        <ListsOverview
+          lists={lists}
+          onOpen={setActiveListId}
+          onCreate={(name) => createListWithSymbol(name, null)}
+        />
+      ) : null}
+
+      {tab === 'lists' && activeList ? (
+        <ListDetail
+          list={activeList}
+          onBack={() => setActiveListId(null)}
+          onRemoveSymbol={(symbol) => toggleSymbolInList(activeList.id, symbol)}
+          onDeleteList={() => {
+            setLists((previous) => previous.filter((l) => l.id !== activeList.id));
+            setActiveListId(null);
+          }}
+          onOpenSymbol={setFocusedSymbol}
+          onAddSymbol={(symbol) => {
+            if (!activeList.symbols.includes(symbol)) {
+              toggleSymbolInList(activeList.id, symbol);
+            }
+          }}
+        />
+      ) : null}
+
+      {focusedSymbol ? (
+        <DetailPanel symbol={focusedSymbol} {...wrappedDetailProps} />
+      ) : null}
+    </div>
+  );
+}
