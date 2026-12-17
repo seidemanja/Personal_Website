@@ -14,6 +14,12 @@ const STATUS_LABELS = {
 const SORTABLE_COLUMNS = [
   { key: 'symbol', label: 'Symbol', get: (symbol) => symbol },
   { key: 'price', label: 'Price', get: (symbol, quote) => quote?.livePrice },
+  { key: 'ref', label: 'Ref', get: (symbol, quote, refs) => refs?.[symbol] },
+  {
+    key: 'refPercent',
+    label: 'To Ref',
+    get: (symbol, quote, refs) => refToPercent(quote, refs?.[symbol]),
+  },
   { key: 'today', label: 'Today', get: (symbol, quote) => regularSessionPercent(quote) },
   { key: 'preMkt', label: 'Pre-Mkt', get: (symbol, quote) => quote?.preMarketChangePercent },
   { key: 'afterHrs', label: 'After-Hrs', get: (symbol, quote) => quote?.postMarketChangePercent },
@@ -49,11 +55,40 @@ function liveChangePercent(quote) {
   return quote.regularMarketChangePercent;
 }
 
+// Percent change from the current live price to a reference price - how far the
+// stock still has to move (positive) or how far past it already is (negative).
+function refToPercent(quote, ref) {
+  if (!quote || typeof quote.livePrice !== 'number' || typeof ref !== 'number' || !ref) {
+    return null;
+  }
+  return ((ref - quote.livePrice) / quote.livePrice) * 100;
+}
+
+function parseRefPaste(text) {
+  const refs = {};
+  text
+    .split(/[,\n]/)
+    .map((piece) => piece.trim())
+    .filter(Boolean)
+    .forEach((piece) => {
+      const [rawSymbol, rawValue] = piece.split(':');
+      if (!rawSymbol || rawValue === undefined) return;
+      const symbol = rawSymbol.trim().toUpperCase();
+      const value = Number(rawValue.trim());
+      if (symbol && Number.isFinite(value)) {
+        refs[symbol] = value;
+      }
+    });
+  return refs;
+}
+
 function readLists() {
   try {
     const raw = window.localStorage.getItem(LISTS_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed)
+      ? parsed.map((list) => ({ ...list, refs: list.refs || {} }))
+      : [];
   } catch {
     return [];
   }
@@ -508,12 +543,21 @@ function ListsOverview({ lists, onOpen, onCreate }) {
   );
 }
 
-function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, onAddSymbol }) {
+function ListDetail({
+  list,
+  onBack,
+  onRemoveSymbol,
+  onDeleteList,
+  onOpenSymbol,
+  onAddSymbol,
+  onSetRefs,
+}) {
   const [quotes, setQuotes] = useState({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [addValue, setAddValue] = useState('');
   const [sort, setSort] = useState({ key: null, direction: 'asc' });
+  const [refPasteText, setRefPasteText] = useState('');
   const refreshTimer = useRef(null);
 
   const toggleSort = (key) => {
@@ -536,7 +580,7 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
 
     const decorated = list.symbols.map((symbol) => ({
       symbol,
-      value: column.get(symbol, quotes[symbol]),
+      value: column.get(symbol, quotes[symbol], list.refs),
     }));
 
     decorated.sort((a, b) => {
@@ -555,7 +599,7 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
     });
 
     return decorated.map((d) => d.symbol);
-  }, [list.symbols, quotes, sort]);
+  }, [list.symbols, list.refs, quotes, sort]);
 
   // All US-listed stocks share one market clock, so any loaded quote tells us
   // the session everyone is currently in.
@@ -630,6 +674,29 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
         </button>
       </form>
 
+      <details className={styles.refPasteBox}>
+        <summary>Paste Ref values</summary>
+        <textarea
+          className={styles.refPasteInput}
+          placeholder="AAPL:150, MSFT: 300"
+          value={refPasteText}
+          onChange={(event) => setRefPasteText(event.target.value)}
+        />
+        <button
+          type="button"
+          onClick={() => {
+            const parsed = parseRefPaste(refPasteText);
+            if (Object.keys(parsed).length) {
+              onSetRefs(parsed);
+              setRefPasteText('');
+            }
+          }}
+          disabled={!refPasteText.trim()}
+        >
+          Apply
+        </button>
+      </details>
+
       {error ? <p className={styles.pinError}>{error}</p> : null}
 
       {list.symbols.length === 0 ? (
@@ -682,6 +749,28 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
                       ) : null}
                     </td>
                     <td>{quote ? formatPrice(quote.livePrice, quote.currency) : '…'}</td>
+                    <td>
+                      <input
+                        key={`${symbol}-${list.refs?.[symbol] ?? ''}`}
+                        type="text"
+                        inputMode="decimal"
+                        className={styles.refInput}
+                        defaultValue={list.refs?.[symbol] ?? ''}
+                        placeholder="—"
+                        onBlur={(event) => {
+                          const raw = event.target.value.trim();
+                          const value = Number(raw);
+                          if (raw && Number.isFinite(value)) {
+                            onSetRefs({ [symbol]: value });
+                          } else if (!raw && symbol in (list.refs || {})) {
+                            onSetRefs({ [symbol]: undefined });
+                          }
+                        }}
+                      />
+                    </td>
+                    <td className={percentClassName(refToPercent(quote, list.refs?.[symbol]))}>
+                      {formatPercent(refToPercent(quote, list.refs?.[symbol]))}
+                    </td>
                     <td className={quote ? percentClassName(regularSessionPercent(quote)) : ''}>
                       {!quote
                         ? '…'
@@ -840,9 +929,22 @@ export default function StockTrackerPage() {
     const id = `list-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setLists((previous) => [
       ...previous,
-      { id, name, symbols: symbol ? [symbol] : [] },
+      { id, name, symbols: symbol ? [symbol] : [], refs: {} },
     ]);
     return id;
+  };
+
+  const setRefsForList = (listId, patch) => {
+    setLists((previous) =>
+      previous.map((list) => {
+        if (list.id !== listId) return list;
+        const nextRefs = { ...list.refs, ...patch };
+        Object.keys(nextRefs).forEach((key) => {
+          if (nextRefs[key] === undefined) delete nextRefs[key];
+        });
+        return { ...list, refs: nextRefs };
+      }),
+    );
   };
 
   const activeList = lists.find((list) => list.id === activeListId) || null;
@@ -962,6 +1064,7 @@ export default function StockTrackerPage() {
             setActiveListId(null);
           }}
           onOpenSymbol={setFocusedSymbol}
+          onSetRefs={(patch) => setRefsForList(activeList.id, patch)}
           onAddSymbol={(symbol) => {
             if (!activeList.symbols.includes(symbol)) {
               toggleSymbolInList(activeList.id, symbol);
