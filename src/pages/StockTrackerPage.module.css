@@ -371,6 +371,55 @@
   text-transform: uppercase;
 }
 
+.sortButton {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.stickyCol {
+  position: sticky;
+  left: 0;
+  background: #fff;
+  box-shadow: 2px 0 4px -2px rgba(15, 17, 21, 0.15);
+}
+
+thead .stickyCol {
+  z-index: 2;
+  background: #fff;
+}
+
+tbody .stickyCol {
+  z-index: 1;
+}
+
+.searchResults {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.searchResultItem {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  border: 1px solid #e5e7eb;
+  background: #fff;
+  border-radius: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
 .removeButton {
   border: none;
   background: #fee2e2;

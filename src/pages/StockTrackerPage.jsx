@@ -11,6 +11,21 @@ const STATUS_LABELS = {
   closed: { label: 'Closed', className: 'statusClosed' },
 };
 
+const SORTABLE_COLUMNS = [
+  { key: 'symbol', label: 'Symbol', get: (symbol) => symbol },
+  { key: 'price', label: 'Price', get: (symbol, quote) => quote?.livePrice },
+  { key: 'today', label: 'Today', get: (symbol, quote) => quote?.regularMarketChangePercent },
+  { key: 'preMkt', label: 'Pre-Mkt', get: (symbol, quote) => quote?.preMarketPrice },
+  { key: 'afterHrs', label: 'After-Hrs', get: (symbol, quote) => quote?.postMarketPrice },
+  { key: 'prevClose', label: 'Prev Close', get: (symbol, quote) => quote?.previousClose },
+  { key: 'pe', label: 'P/E', get: (symbol, quote) => quote?.trailingPE },
+  { key: 'divYield', label: 'Div Yld', get: (symbol, quote) => quote?.dividendYieldPercent },
+];
+
+function isMissing(value) {
+  return value === null || value === undefined || (typeof value === 'number' && Number.isNaN(value));
+}
+
 function readLists() {
   try {
     const raw = window.localStorage.getItem(LISTS_STORAGE_KEY);
@@ -466,7 +481,49 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [addValue, setAddValue] = useState('');
+  const [sort, setSort] = useState({ key: null, direction: 'asc' });
   const refreshTimer = useRef(null);
+
+  const toggleSort = (key) => {
+    setSort((previous) =>
+      previous.key === key
+        ? { key, direction: previous.direction === 'asc' ? 'desc' : 'asc' }
+        : { key, direction: 'asc' },
+    );
+  };
+
+  const sortedSymbols = useMemo(() => {
+    if (!sort.key) {
+      return list.symbols;
+    }
+
+    const column = SORTABLE_COLUMNS.find((c) => c.key === sort.key);
+    if (!column) {
+      return list.symbols;
+    }
+
+    const decorated = list.symbols.map((symbol) => ({
+      symbol,
+      value: column.get(symbol, quotes[symbol]),
+    }));
+
+    decorated.sort((a, b) => {
+      const aMissing = isMissing(a.value);
+      const bMissing = isMissing(b.value);
+      if (aMissing || bMissing) {
+        return aMissing === bMissing ? 0 : aMissing ? 1 : -1;
+      }
+
+      const cmp =
+        typeof a.value === 'number' && typeof b.value === 'number'
+          ? a.value - b.value
+          : String(a.value).localeCompare(String(b.value));
+
+      return sort.direction === 'asc' ? cmp : -cmp;
+    });
+
+    return decorated.map((d) => d.symbol);
+  }, [list.symbols, quotes, sort]);
 
   const refresh = useCallback(() => {
     if (!list.symbols.length) {
@@ -539,24 +596,31 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
           <table className={styles.table}>
             <thead>
               <tr>
-                <th>Symbol</th>
-                <th>Price</th>
-                <th>Today</th>
-                <th>Pre-Mkt</th>
-                <th>After-Hrs</th>
-                <th>Prev Close</th>
-                <th>P/E</th>
-                <th>Div Yld</th>
+                {SORTABLE_COLUMNS.map((column) => (
+                  <th
+                    key={column.key}
+                    className={column.key === 'symbol' ? styles.stickyCol : undefined}
+                  >
+                    <button
+                      type="button"
+                      className={styles.sortButton}
+                      onClick={() => toggleSort(column.key)}
+                    >
+                      {column.label}
+                      {sort.key === column.key ? (sort.direction === 'asc' ? ' ▲' : ' ▼') : ''}
+                    </button>
+                  </th>
+                ))}
                 <th aria-label="Remove" />
               </tr>
             </thead>
             <tbody>
-              {list.symbols.map((symbol) => {
+              {sortedSymbols.map((symbol) => {
                 const quote = quotes[symbol];
                 const status = quote ? STATUS_LABELS[quote.status] : null;
                 return (
                   <tr key={symbol}>
-                    <td>
+                    <td className={styles.stickyCol}>
                       <button
                         type="button"
                         className={styles.linkButton}
@@ -628,6 +692,9 @@ export default function StockTrackerPage() {
   const [authState, setAuthState] = useState('checking');
   const [tab, setTab] = useState('lookup');
   const [searchInput, setSearchInput] = useState('');
+  const [searchResults, setSearchResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
   const [focusedSymbol, setFocusedSymbol] = useState(null);
   const [lists, setLists] = useState(() => readLists());
   const [activeListId, setActiveListId] = useState(null);
@@ -665,8 +732,37 @@ export default function StockTrackerPage() {
 
   const handleLookup = (event) => {
     event.preventDefault();
-    const symbol = searchInput.trim().toUpperCase();
-    if (!symbol) return;
+    const query = searchInput.trim();
+    if (!query) return;
+
+    setSearching(true);
+    setSearchError('');
+    setSearchResults(null);
+
+    callStocksApi(`/api/stocks-search?q=${encodeURIComponent(query)}`)
+      .then((body) => {
+        const matches = body?.matches || [];
+        const exactMatch = matches.find(
+          (match) => match.symbol.toUpperCase() === query.toUpperCase(),
+        );
+
+        if (exactMatch) {
+          openSymbolFromSearch(exactMatch.symbol);
+        } else if (matches.length === 1) {
+          openSymbolFromSearch(matches[0].symbol);
+        } else if (matches.length === 0) {
+          setSearchError(`No matches found for "${query}".`);
+        } else {
+          setSearchResults(matches);
+        }
+      })
+      .catch((err) => setSearchError(err.message || 'Search failed.'))
+      .finally(() => setSearching(false));
+  };
+
+  const openSymbolFromSearch = (symbol) => {
+    setSearchResults(null);
+    setSearchError('');
     setFocusedSymbol(symbol);
   };
 
@@ -757,13 +853,39 @@ export default function StockTrackerPage() {
           <form className={styles.searchForm} onSubmit={handleLookup}>
             <input
               type="text"
-              placeholder="Ticker symbol, e.g. AAPL"
+              placeholder="Ticker or company name, e.g. AAPL or Apple"
               value={searchInput}
-              onChange={(event) => setSearchInput(event.target.value)}
-              autoCapitalize="characters"
+              onChange={(event) => {
+                setSearchInput(event.target.value);
+                setSearchResults(null);
+                setSearchError('');
+              }}
             />
-            <button type="submit">Look up</button>
+            <button type="submit" disabled={searching || !searchInput.trim()}>
+              {searching ? 'Searching…' : 'Look up'}
+            </button>
           </form>
+
+          {searchError ? <p className={styles.pinError}>{searchError}</p> : null}
+
+          {searchResults ? (
+            <div className={styles.searchResults}>
+              {searchResults.map((match) => (
+                <button
+                  type="button"
+                  key={match.symbol}
+                  className={styles.searchResultItem}
+                  onClick={() => openSymbolFromSearch(match.symbol)}
+                >
+                  <strong>{match.symbol}</strong>
+                  <span className={styles.muted}>
+                    {match.name}
+                    {match.exchange ? ` · ${match.exchange}` : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
