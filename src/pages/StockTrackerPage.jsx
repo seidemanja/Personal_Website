@@ -83,13 +83,13 @@ function liveChangePercent(quote) {
   return quote.regularMarketChangePercent;
 }
 
-// Percent change from the current live price to a reference price - how far the
-// stock still has to move (positive) or how far past it already is (negative).
+// Percent change of the current live price relative to the reference price -
+// positive when the stock has risen above Ref, negative when it's still below it.
 function refToPercent(quote, ref) {
   if (!quote || typeof quote.livePrice !== 'number' || typeof ref !== 'number' || !ref) {
     return null;
   }
-  return ((ref - quote.livePrice) / quote.livePrice) * 100;
+  return ((quote.livePrice - ref) / ref) * 100;
 }
 
 // The list's columns, in the order they should render - everything except
