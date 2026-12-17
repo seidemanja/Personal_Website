@@ -206,7 +206,8 @@
 }
 
 .compactStatusPre,
-.compactStatusPost {
+.compactStatusPost,
+.compactStatusOpen {
   margin-left: 6px;
   font-size: 0.65rem;
   font-weight: 800;
@@ -220,6 +221,10 @@
 
 .compactStatusPost {
   color: #5b21b6;
+}
+
+.compactStatusOpen {
+  color: #166534;
 }
 
 .statusPre {

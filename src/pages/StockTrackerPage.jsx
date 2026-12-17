@@ -953,6 +953,8 @@ function ListDetail({
                         <span className={styles.compactStatusPre}>PRE</span>
                       ) : quote?.status === 'after-hours' ? (
                         <span className={styles.compactStatusPost}>POST</span>
+                      ) : quote?.status === 'open' ? (
+                        <span className={styles.compactStatusOpen}>OPEN</span>
                       ) : status ? (
                         <span className={`${styles.statusDotLabel} ${styles[status.className]}`}>
                           {status.label}
