@@ -831,7 +831,7 @@ function ListDetail({
     }
 
     callStocksApi(
-      `/api/stocks-chart-batch?symbols=${encodeURIComponent(list.symbols.join(','))}`,
+      `/api/stocks-chart?symbols=${encodeURIComponent(list.symbols.join(','))}`,
     )
       .then((body) => setCharts(body?.charts || {}))
       .catch(() => {});
@@ -1130,7 +1130,7 @@ export default function StockTrackerPage() {
     if (authState !== 'in') return;
     let cancelled = false;
     setGlobalNews(null);
-    callStocksApi('/api/stocks-news-global')
+    callStocksApi('/api/stocks-news?global=1')
       .then((body) => {
         if (!cancelled) setGlobalNews(body?.articles || []);
       })
@@ -1150,7 +1150,7 @@ export default function StockTrackerPage() {
     }
     let cancelled = false;
     setWatchlistNews(null);
-    callStocksApi(`/api/stocks-news-watchlist?symbols=${encodeURIComponent(allTickersKey)}`)
+    callStocksApi(`/api/stocks-news?symbols=${encodeURIComponent(allTickersKey)}`)
       .then((body) => {
         if (!cancelled) setWatchlistNews(body?.articles || []);
       })

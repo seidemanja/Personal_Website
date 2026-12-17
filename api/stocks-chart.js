@@ -1,6 +1,8 @@
 import { requireSession } from './_stocksAuth.js';
 import { fetchSessionChart } from './_yahooChart.js';
 
+const MAX_SYMBOLS = 25;
+
 export default async function handler(request, response) {
   if (request.method !== 'GET') {
     response.setHeader('Allow', 'GET');
@@ -11,11 +13,38 @@ export default async function handler(request, response) {
     return undefined;
   }
 
+  const symbolsRaw =
+    typeof request.query.symbols === 'string' ? request.query.symbols : '';
+
+  if (symbolsRaw) {
+    const symbols = symbolsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, MAX_SYMBOLS);
+
+    if (!symbols.length) {
+      return response.status(400).json({ error: 'symbols is required' });
+    }
+
+    const settled = await Promise.allSettled(symbols.map((symbol) => fetchSessionChart(symbol)));
+
+    const charts = {};
+    settled.forEach((outcome, index) => {
+      const symbol = symbols[index].toUpperCase();
+      if (outcome.status === 'fulfilled') {
+        charts[symbol] = outcome.value;
+      }
+    });
+
+    return response.status(200).json({ charts });
+  }
+
   const symbol =
     typeof request.query.symbol === 'string' ? request.query.symbol.trim() : '';
 
   if (!symbol) {
-    return response.status(400).json({ error: 'symbol is required' });
+    return response.status(400).json({ error: 'symbol or symbols is required' });
   }
 
   try {
