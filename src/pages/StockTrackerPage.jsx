@@ -671,7 +671,11 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
                       >
                         {symbol}
                       </button>
-                      {status ? (
+                      {quote?.status === 'pre-market' ? (
+                        <span className={styles.compactStatusPre}>PRE</span>
+                      ) : quote?.status === 'after-hours' ? (
+                        <span className={styles.compactStatusPost}>POST</span>
+                      ) : status ? (
                         <span className={`${styles.statusDotLabel} ${styles[status.className]}`}>
                           {status.label}
                         </span>

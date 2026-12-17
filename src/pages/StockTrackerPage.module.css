@@ -133,6 +133,23 @@
   vertical-align: middle;
 }
 
+.compactStatusPre,
+.compactStatusPost {
+  margin-left: 6px;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  vertical-align: middle;
+}
+
+.compactStatusPre {
+  color: #b45309;
+}
+
+.compactStatusPost {
+  color: #5b21b6;
+}
+
 .statusPre {
   background: #fef3c7;
   color: #92400e;
