@@ -1,5 +1,6 @@
 import { requireSession } from './_stocksAuth.js';
 import { searchNews, mergeArticles } from './_yahooNews.js';
+import { resolveModel } from '../server/ai/modelConfig.js';
 
 // The three major US indices - stories about broad market drivers (Fed moves,
 // jobs reports, inflation data, big index-wide rallies/selloffs) are reliably
@@ -10,6 +11,151 @@ const NEWS_WINDOW_HOURS = 36;
 const MAX_MARKET_ARTICLES = 12;
 const MAX_WATCHLIST_SYMBOLS = 40;
 const MAX_WATCHLIST_ARTICLES = 25;
+const MAX_DIGEST_ARTICLES = 30;
+const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
+
+async function fetchGlobalArticles() {
+  const settled = await Promise.allSettled(MARKET_QUERIES.map((query) => searchNews(query, 12)));
+  const resultsBySymbol = settled
+    .map((outcome, index) =>
+      outcome.status === 'fulfilled'
+        ? { symbol: MARKET_QUERIES[index], articles: outcome.value }
+        : null,
+    )
+    .filter(Boolean);
+  return mergeArticles(resultsBySymbol, NEWS_WINDOW_HOURS);
+}
+
+async function fetchWatchlistArticles(symbols) {
+  if (!symbols.length) return [];
+  const settled = await Promise.allSettled(symbols.map((symbol) => searchNews(symbol, 6)));
+  const resultsBySymbol = settled
+    .map((outcome, index) =>
+      outcome.status === 'fulfilled' ? { symbol: symbols[index], articles: outcome.value } : null,
+    )
+    .filter(Boolean);
+  return mergeArticles(resultsBySymbol, NEWS_WINDOW_HOURS);
+}
+
+function parseSymbols(raw, max) {
+  return [
+    ...new Set(
+      (raw || '')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean),
+    ),
+  ].slice(0, max);
+}
+
+function hoursAgo(publishedAt) {
+  const diffMs = Date.now() - new Date(publishedAt).getTime();
+  return Math.max(0, diffMs / 3600000);
+}
+
+function extractOutputText(data) {
+  if (typeof data?.output_text === 'string') return data.output_text;
+  const texts = [];
+  for (const item of data?.output || []) {
+    for (const part of item?.content || []) {
+      if (part?.type === 'output_text' && typeof part.text === 'string') {
+        texts.push(part.text);
+      }
+    }
+  }
+  return texts.join('\n');
+}
+
+function parseBullets(text) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return [];
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed.map((item) => String(item).trim()).filter(Boolean);
+    }
+    if (Array.isArray(parsed?.bullets)) {
+      return parsed.bullets.map((item) => String(item).trim()).filter(Boolean);
+    }
+  } catch {
+    // Fall through to line-based parsing below.
+  }
+
+  return trimmed
+    .split('\n')
+    .map((line) => line.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter(Boolean);
+}
+
+async function buildDigest(symbols) {
+  const [globalArticles, watchlistArticles] = await Promise.all([
+    fetchGlobalArticles(),
+    fetchWatchlistArticles(symbols),
+  ]);
+
+  const combined = mergeArticles(
+    [
+      { symbol: null, articles: globalArticles },
+      { symbol: null, articles: watchlistArticles },
+    ],
+    NEWS_WINDOW_HOURS,
+  ).slice(0, MAX_DIGEST_ARTICLES);
+
+  if (!combined.length) {
+    return [];
+  }
+
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error('OpenAI API key is not configured');
+  }
+
+  const articleLines = combined
+    .map((article, index) => {
+      const hrs = hoursAgo(article.publishedAt);
+      const age = hrs < 1 ? `${Math.round(hrs * 60)}m ago` : `${Math.round(hrs)}h ago`;
+      const tickers = article.matchedSymbols?.length
+        ? ` [tickers: ${article.matchedSymbols.join(', ')}]`
+        : ' [general market]';
+      return `${index + 1}. "${article.title}" - ${article.publisher}, ${age}${tickers}`;
+    })
+    .join('\n');
+
+  const watchlistLine = symbols.length
+    ? `The user's watchlist tickers are: ${symbols.join(', ')}.`
+    : "The user hasn't saved any watchlist tickers yet.";
+
+  const instructions = `You are a terse financial news editor. You are given recent headlines (last ${NEWS_WINDOW_HOURS} hours) tagged either "general market" or with specific stock tickers. ${watchlistLine}
+
+Pick ONLY the handful of items that truly matter: stories moving the whole market significantly (Fed/rate decisions, major economic data like jobs or inflation reports, broad market rallies/selloffs), or stories driving a big move in one of the user's specific watchlist tickers. Skip routine, minor, or speculative items.
+
+For each item you pick, write one brief bullet: what happened (today or very recently) and the likely implication for stocks, if any. Keep each bullet to one short sentence. Return 2 to 5 bullets - fewer is fine if little is truly significant, and return an empty array if nothing qualifies.
+
+Respond with ONLY a JSON array of strings, no other text.`;
+
+  const openAiResponse = await fetch(OPENAI_RESPONSES_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: resolveModel('fast').model,
+      instructions,
+      input: articleLines,
+      stream: false,
+      max_output_tokens: 500,
+    }),
+  });
+
+  if (!openAiResponse.ok) {
+    const errorText = await openAiResponse.text().catch(() => '');
+    throw new Error(`OpenAI returned ${openAiResponse.status}: ${errorText.slice(0, 300)}`);
+  }
+
+  const data = await openAiResponse.json();
+  return parseBullets(extractOutputText(data));
+}
 
 export default async function handler(request, response) {
   if (request.method !== 'GET') {
@@ -21,24 +167,26 @@ export default async function handler(request, response) {
     return undefined;
   }
 
+  if (request.query.digest) {
+    const symbols = parseSymbols(
+      typeof request.query.symbols === 'string' ? request.query.symbols : '',
+      MAX_WATCHLIST_SYMBOLS,
+    );
+
+    try {
+      const bullets = await buildDigest(symbols);
+      return response.status(200).json({ bullets });
+    } catch (error) {
+      return response.status(502).json({
+        error: 'Could not build news digest',
+        message: error instanceof Error ? error.message : undefined,
+      });
+    }
+  }
+
   if (request.query.global) {
     try {
-      const settled = await Promise.allSettled(
-        MARKET_QUERIES.map((query) => searchNews(query, 12)),
-      );
-
-      const resultsBySymbol = settled
-        .map((outcome, index) =>
-          outcome.status === 'fulfilled'
-            ? { symbol: MARKET_QUERIES[index], articles: outcome.value }
-            : null,
-        )
-        .filter(Boolean);
-
-      const articles = mergeArticles(resultsBySymbol, NEWS_WINDOW_HOURS).slice(
-        0,
-        MAX_MARKET_ARTICLES,
-      );
+      const articles = (await fetchGlobalArticles()).slice(0, MAX_MARKET_ARTICLES);
       return response.status(200).json({ articles });
     } catch (error) {
       return response.status(502).json({
@@ -51,33 +199,11 @@ export default async function handler(request, response) {
   const symbolsRaw = typeof request.query.symbols === 'string' ? request.query.symbols : '';
 
   if (symbolsRaw) {
-    const symbols = [
-      ...new Set(
-        symbolsRaw
-          .split(',')
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean),
-      ),
-    ].slice(0, MAX_WATCHLIST_SYMBOLS);
-
+    const symbols = parseSymbols(symbolsRaw, MAX_WATCHLIST_SYMBOLS);
     if (!symbols.length) {
       return response.status(200).json({ articles: [] });
     }
-
-    const settled = await Promise.allSettled(symbols.map((symbol) => searchNews(symbol, 6)));
-
-    const resultsBySymbol = settled
-      .map((outcome, index) =>
-        outcome.status === 'fulfilled'
-          ? { symbol: symbols[index], articles: outcome.value }
-          : null,
-      )
-      .filter(Boolean);
-
-    const articles = mergeArticles(resultsBySymbol, NEWS_WINDOW_HOURS).slice(
-      0,
-      MAX_WATCHLIST_ARTICLES,
-    );
+    const articles = (await fetchWatchlistArticles(symbols)).slice(0, MAX_WATCHLIST_ARTICLES);
     return response.status(200).json({ articles });
   }
 
@@ -85,7 +211,7 @@ export default async function handler(request, response) {
     typeof request.query.symbol === 'string' ? request.query.symbol.trim() : '';
 
   if (!symbol) {
-    return response.status(400).json({ error: 'symbol, symbols, or global is required' });
+    return response.status(400).json({ error: 'symbol, symbols, global, or digest is required' });
   }
 
   try {

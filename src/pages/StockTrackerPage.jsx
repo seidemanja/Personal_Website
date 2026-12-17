@@ -1238,6 +1238,7 @@ export default function StockTrackerPage() {
   const [activeListId, setActiveListId] = useState(null);
   const [globalNews, setGlobalNews] = useState(null);
   const [watchlistNews, setWatchlistNews] = useState(null);
+  const [newsDigest, setNewsDigest] = useState(null);
 
   const allTickers = useMemo(
     () => [...new Set(lists.flatMap((list) => list.symbols))],
@@ -1306,6 +1307,22 @@ export default function StockTrackerPage() {
       })
       .catch(() => {
         if (!cancelled) setWatchlistNews([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState, allTickersKey]);
+
+  useEffect(() => {
+    if (authState !== 'in') return undefined;
+    let cancelled = false;
+    setNewsDigest(null);
+    callStocksApi(`/api/stocks-news?digest=1&symbols=${encodeURIComponent(allTickersKey)}`)
+      .then((body) => {
+        if (!cancelled) setNewsDigest(body?.bullets || []);
+      })
+      .catch(() => {
+        if (!cancelled) setNewsDigest([]);
       });
     return () => {
       cancelled = true;
@@ -1481,6 +1498,27 @@ export default function StockTrackerPage() {
               ))}
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {tab === 'lookup' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Today's Key Takeaways</h2>
+          <p className={styles.muted}>
+            The handful of stories actually worth knowing about - big market-wide
+            drivers, or big moves in your watchlist tickers.
+          </p>
+          {newsDigest === null ? (
+            <p className={styles.muted}>Summarizing today's news…</p>
+          ) : newsDigest.length === 0 ? (
+            <p className={styles.muted}>Nothing stands out right now.</p>
+          ) : (
+            <ul className={styles.digestList}>
+              {newsDigest.map((bullet, index) => (
+                <li key={index}>{bullet}</li>
+              ))}
+            </ul>
+          )}
         </div>
       ) : null}
 

@@ -392,6 +392,16 @@
   gap: 10px;
 }
 
+.digestList {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
 .newsLink {
   display: block;
   color: #111827;
