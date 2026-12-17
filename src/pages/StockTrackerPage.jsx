@@ -3,6 +3,35 @@ import { X } from 'lucide-react';
 import styles from './StockTrackerPage.module.css';
 
 const LISTS_STORAGE_KEY = 'stocksApp.lists.v1';
+const REF_SEED_KEY = 'stocksApp.refsSeeded.v1';
+
+// One-time starter Ref values for a list named "List 1" - only fills symbols
+// that don't already have a Ref set, and only ever runs once (tracked by
+// REF_SEED_KEY) so clearing a value later doesn't bring it back.
+const DEFAULT_REFS = {
+  AWK: 135.11,
+  MCD: 274.39,
+  DUK: 121.1,
+  WM: 124.03,
+  WMT: 50.77,
+  AMZN: 172.88,
+  MSFT: 327.47,
+  ORLY: 53.12,
+  UNH: 327.79,
+  RSG: 221.64,
+  MA: 345.96,
+  V: 215.68,
+  VTV: 206.75,
+  'BRK-B': 461.8,
+  ETR: 89.28,
+  VTI: 339.86,
+  NEE: 76.32,
+  PGR: 178.64,
+  GOOGL: 182.14,
+  ABBV: 184.34,
+  SCHG: 33.05,
+  META: 194.83,
+};
 
 const STATUS_LABELS = {
   'pre-market': { label: 'Pre-Market', className: 'statusPre' },
@@ -82,13 +111,40 @@ function parseRefPaste(text) {
   return refs;
 }
 
+function seedDefaultRefs(lists) {
+  try {
+    if (window.localStorage.getItem(REF_SEED_KEY)) {
+      return lists;
+    }
+    window.localStorage.setItem(REF_SEED_KEY, '1');
+  } catch {
+    return lists;
+  }
+
+  return lists.map((list) => {
+    if (list.name.trim().toLowerCase() !== 'list 1') return list;
+
+    const nextRefs = { ...list.refs };
+    let changed = false;
+    list.symbols.forEach((symbol) => {
+      if (nextRefs[symbol] === undefined && DEFAULT_REFS[symbol] !== undefined) {
+        nextRefs[symbol] = DEFAULT_REFS[symbol];
+        changed = true;
+      }
+    });
+
+    return changed ? { ...list, refs: nextRefs } : list;
+  });
+}
+
 function readLists() {
   try {
     const raw = window.localStorage.getItem(LISTS_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed)
+    const lists = Array.isArray(parsed)
       ? parsed.map((list) => ({ ...list, refs: list.refs || {} }))
       : [];
+    return seedDefaultRefs(lists);
   } catch {
     return [];
   }
@@ -686,6 +742,7 @@ function ListDetail({
   const [sort, setSort] = useState({ key: null, direction: 'asc' });
   const [refPasteText, setRefPasteText] = useState('');
   const [charts, setCharts] = useState({});
+  const [refUiState, setRefUiState] = useState({});
   const refreshTimer = useRef(null);
 
   const toggleSort = (key) => {
@@ -906,23 +963,53 @@ function ListDetail({
                       />
                     </td>
                     <td>
-                      <input
-                        key={`${symbol}-${list.refs?.[symbol] ?? ''}`}
-                        type="text"
-                        inputMode="decimal"
-                        className={styles.refInput}
-                        defaultValue={list.refs?.[symbol] ?? ''}
-                        placeholder="—"
-                        onBlur={(event) => {
-                          const raw = event.target.value.trim();
-                          const value = Number(raw);
-                          if (raw && Number.isFinite(value)) {
-                            onSetRefs({ [symbol]: value });
-                          } else if (!raw && symbol in (list.refs || {})) {
-                            onSetRefs({ [symbol]: undefined });
+                      {refUiState[symbol] === 'editing' ? (
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          className={styles.refInput}
+                          autoFocus
+                          defaultValue={list.refs?.[symbol] ?? ''}
+                          placeholder="—"
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') event.target.blur();
+                          }}
+                          onBlur={(event) => {
+                            const raw = event.target.value.trim();
+                            const value = Number(raw);
+                            if (raw && Number.isFinite(value)) {
+                              onSetRefs({ [symbol]: value });
+                            } else if (!raw && symbol in (list.refs || {})) {
+                              onSetRefs({ [symbol]: undefined });
+                            }
+                            setRefUiState((previous) => {
+                              const next = { ...previous };
+                              delete next[symbol];
+                              return next;
+                            });
+                          }}
+                        />
+                      ) : refUiState[symbol] === 'confirm' ? (
+                        <button
+                          type="button"
+                          className={styles.refEditButton}
+                          onClick={() =>
+                            setRefUiState((previous) => ({ ...previous, [symbol]: 'editing' }))
                           }
-                        }}
-                      />
+                        >
+                          Edit
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={styles.refLockedValue}
+                          onClick={() =>
+                            setRefUiState((previous) => ({ ...previous, [symbol]: 'confirm' }))
+                          }
+                        >
+                          {typeof list.refs?.[symbol] === 'number' ? list.refs[symbol] : '—'}
+                        </button>
+                      )}
                     </td>
                     <td className={percentClassName(refToPercent(quote, list.refs?.[symbol]))}>
                       {formatPercent(refToPercent(quote, list.refs?.[symbol]))}

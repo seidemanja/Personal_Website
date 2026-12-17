@@ -136,6 +136,27 @@
   font-size: 0.85rem;
 }
 
+.refLockedValue {
+  background: none;
+  border: none;
+  padding: 4px 2px;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.refEditButton {
+  padding: 4px 10px;
+  border: 1px solid #1d4ed8;
+  border-radius: 6px;
+  background: #eff4ff;
+  color: #1d4ed8;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
 .muted {
   color: #6b7280;
   font-size: 0.9rem;
