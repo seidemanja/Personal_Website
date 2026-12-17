@@ -14,9 +14,9 @@ const STATUS_LABELS = {
 const SORTABLE_COLUMNS = [
   { key: 'symbol', label: 'Symbol', get: (symbol) => symbol },
   { key: 'price', label: 'Price', get: (symbol, quote) => quote?.livePrice },
-  { key: 'today', label: 'Today', get: (symbol, quote) => quote?.regularMarketChangePercent },
-  { key: 'preMkt', label: 'Pre-Mkt', get: (symbol, quote) => quote?.preMarketPrice },
-  { key: 'afterHrs', label: 'After-Hrs', get: (symbol, quote) => quote?.postMarketPrice },
+  { key: 'today', label: 'Today', get: (symbol, quote) => regularSessionPercent(quote) },
+  { key: 'preMkt', label: 'Pre-Mkt', get: (symbol, quote) => quote?.preMarketChangePercent },
+  { key: 'afterHrs', label: 'After-Hrs', get: (symbol, quote) => quote?.postMarketChangePercent },
   { key: 'prevClose', label: 'Prev Close', get: (symbol, quote) => quote?.previousClose },
   { key: 'pe', label: 'P/E', get: (symbol, quote) => quote?.trailingPE },
   { key: 'divYield', label: 'Div Yld', get: (symbol, quote) => quote?.dividendYieldPercent },
@@ -24,6 +24,29 @@ const SORTABLE_COLUMNS = [
 
 function isMissing(value) {
   return value === null || value === undefined || (typeof value === 'number' && Number.isNaN(value));
+}
+
+// Yahoo's regularMarketChangePercent compares the regular session's price to the
+// prior close - but before today's regular session opens, that "regular price"
+// is still yesterday's close, so the figure is really yesterday's finished change,
+// not today's. Treat it as unavailable during pre-market to avoid showing that
+// stale number under a "Today" label.
+function regularSessionPercent(quote) {
+  if (!quote || quote.status === 'pre-market') {
+    return null;
+  }
+  return quote.regularMarketChangePercent;
+}
+
+// The percent that matches whatever price is currently shown as "live".
+function liveChangePercent(quote) {
+  if (quote.status === 'pre-market' && typeof quote.preMarketChangePercent === 'number') {
+    return quote.preMarketChangePercent;
+  }
+  if (quote.status === 'after-hours' && typeof quote.postMarketChangePercent === 'number') {
+    return quote.postMarketChangePercent;
+  }
+  return quote.regularMarketChangePercent;
 }
 
 function readLists() {
@@ -328,8 +351,13 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
               <span className={styles.livePrice}>
                 {formatPrice(quote.livePrice, quote.currency)}
               </span>
-              <span className={percentClassName(quote.regularMarketChangePercent)}>
-                {formatPercent(quote.regularMarketChangePercent)} today
+              <span className={percentClassName(liveChangePercent(quote))}>
+                {formatPercent(liveChangePercent(quote))}{' '}
+                {quote.status === 'pre-market'
+                  ? 'pre-market'
+                  : quote.status === 'after-hours'
+                    ? 'after-hours'
+                    : 'today'}
               </span>
             </div>
 
@@ -342,24 +370,28 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
                 <span className={styles.statLabel}>Regular Price</span>
                 <span>{formatPrice(quote.regularMarketPrice, quote.currency)}</span>
               </div>
-              <div>
-                <span className={styles.statLabel}>Pre-Market</span>
-                <span>
-                  {formatPrice(quote.preMarketPrice, quote.currency)}{' '}
-                  <small className={percentClassName(quote.preMarketChangePercent)}>
-                    {formatPercent(quote.preMarketChangePercent)}
-                  </small>
-                </span>
-              </div>
-              <div>
-                <span className={styles.statLabel}>After-Hours</span>
-                <span>
-                  {formatPrice(quote.postMarketPrice, quote.currency)}{' '}
-                  <small className={percentClassName(quote.postMarketChangePercent)}>
-                    {formatPercent(quote.postMarketChangePercent)}
-                  </small>
-                </span>
-              </div>
+              {quote.status === 'pre-market' ? (
+                <div>
+                  <span className={styles.statLabel}>Pre-Market</span>
+                  <span>
+                    {formatPrice(quote.preMarketPrice, quote.currency)}{' '}
+                    <small className={percentClassName(quote.preMarketChangePercent)}>
+                      {formatPercent(quote.preMarketChangePercent)}
+                    </small>
+                  </span>
+                </div>
+              ) : null}
+              {quote.status === 'after-hours' ? (
+                <div>
+                  <span className={styles.statLabel}>After-Hours</span>
+                  <span>
+                    {formatPrice(quote.postMarketPrice, quote.currency)}{' '}
+                    <small className={percentClassName(quote.postMarketChangePercent)}>
+                      {formatPercent(quote.postMarketChangePercent)}
+                    </small>
+                  </span>
+                </div>
+              ) : null}
               <div>
                 <span className={styles.statLabel}>P/E (trailing)</span>
                 <span>
@@ -525,6 +557,17 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
     return decorated.map((d) => d.symbol);
   }, [list.symbols, quotes, sort]);
 
+  // All US-listed stocks share one market clock, so any loaded quote tells us
+  // the session everyone is currently in.
+  const currentStatus = Object.values(quotes).find(Boolean)?.status || null;
+  const showPreMkt = currentStatus === 'pre-market';
+  const showAfterHrs = currentStatus === 'after-hours';
+  const visibleColumns = SORTABLE_COLUMNS.filter(
+    (column) =>
+      (column.key !== 'preMkt' || showPreMkt) &&
+      (column.key !== 'afterHrs' || showAfterHrs),
+  );
+
   const refresh = useCallback(() => {
     if (!list.symbols.length) {
       setQuotes({});
@@ -596,7 +639,7 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
           <table className={styles.table}>
             <thead>
               <tr>
-                {SORTABLE_COLUMNS.map((column) => (
+                {visibleColumns.map((column) => (
                   <th
                     key={column.key}
                     className={column.key === 'symbol' ? styles.stickyCol : undefined}
@@ -635,23 +678,31 @@ function ListDetail({ list, onBack, onRemoveSymbol, onDeleteList, onOpenSymbol, 
                       ) : null}
                     </td>
                     <td>{quote ? formatPrice(quote.livePrice, quote.currency) : '…'}</td>
-                    <td className={quote ? percentClassName(quote.regularMarketChangePercent) : ''}>
-                      {quote ? formatPercent(quote.regularMarketChangePercent) : '…'}
+                    <td className={quote ? percentClassName(regularSessionPercent(quote)) : ''}>
+                      {!quote
+                        ? '…'
+                        : quote.status === 'pre-market'
+                          ? '—'
+                          : formatPercent(regularSessionPercent(quote))}
                     </td>
-                    <td className={quote ? percentClassName(quote.preMarketChangePercent) : ''}>
-                      {quote && typeof quote.preMarketPrice === 'number'
-                        ? `${formatPrice(quote.preMarketPrice, quote.currency)} (${formatPercent(
-                            quote.preMarketChangePercent,
-                          )})`
-                        : '—'}
-                    </td>
-                    <td className={quote ? percentClassName(quote.postMarketChangePercent) : ''}>
-                      {quote && typeof quote.postMarketPrice === 'number'
-                        ? `${formatPrice(quote.postMarketPrice, quote.currency)} (${formatPercent(
-                            quote.postMarketChangePercent,
-                          )})`
-                        : '—'}
-                    </td>
+                    {showPreMkt ? (
+                      <td className={quote ? percentClassName(quote.preMarketChangePercent) : ''}>
+                        {quote && typeof quote.preMarketPrice === 'number'
+                          ? `${formatPrice(quote.preMarketPrice, quote.currency)} (${formatPercent(
+                              quote.preMarketChangePercent,
+                            )})`
+                          : '—'}
+                      </td>
+                    ) : null}
+                    {showAfterHrs ? (
+                      <td className={quote ? percentClassName(quote.postMarketChangePercent) : ''}>
+                        {quote && typeof quote.postMarketPrice === 'number'
+                          ? `${formatPrice(quote.postMarketPrice, quote.currency)} (${formatPercent(
+                              quote.postMarketChangePercent,
+                            )})`
+                          : '—'}
+                      </td>
+                    ) : null}
                     <td>{quote ? formatPrice(quote.previousClose, quote.currency) : '…'}</td>
                     <td>
                       {quote && typeof quote.trailingPE === 'number'
