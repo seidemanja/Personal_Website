@@ -49,6 +49,7 @@ const SORTABLE_COLUMNS = [
     label: 'To Ref',
     get: (symbol, quote, refs) => refToPercent(quote, refs?.[symbol]),
   },
+  { key: 'regPrice', label: 'Reg. Price', get: (symbol, quote) => quote?.regularMarketPrice },
   { key: 'today', label: 'Today', get: (symbol, quote) => regularSessionPercent(quote) },
   { key: 'preMkt', label: 'Pre-Mkt', get: (symbol, quote) => quote?.preMarketChangePercent },
   { key: 'afterHrs', label: 'After-Hrs', get: (symbol, quote) => quote?.postMarketChangePercent },
@@ -61,16 +62,12 @@ function isMissing(value) {
   return value === null || value === undefined || (typeof value === 'number' && Number.isNaN(value));
 }
 
-// Yahoo's regularMarketChangePercent compares the regular session's price to the
-// prior close - but before today's regular session opens, that "regular price"
-// is still yesterday's close, so the figure is really yesterday's finished change,
-// not today's. Treat it as unavailable during pre-market to avoid showing that
-// stale number under a "Today" label.
+// The regular session's own price/percent change - always shown, even pre-market,
+// after-hours, or overnight. Before today's regular session opens this is still
+// yesterday's close-to-close change, which is the most recently completed regular
+// session and exactly what should be displayed.
 function regularSessionPercent(quote) {
-  if (!quote || quote.status === 'pre-market') {
-    return null;
-  }
-  return quote.regularMarketChangePercent;
+  return quote?.regularMarketChangePercent;
 }
 
 // The percent that matches whatever price is currently shown as "live".
@@ -739,18 +736,30 @@ function ListDetail({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [addValue, setAddValue] = useState('');
-  const [sort, setSort] = useState({ key: null, direction: 'asc' });
+  const [manualSort, setManualSort] = useState(null);
   const [refPasteText, setRefPasteText] = useState('');
   const [charts, setCharts] = useState({});
   const [refUiState, setRefUiState] = useState({});
   const refreshTimer = useRef(null);
 
+  // All US-listed stocks share one market clock, so any loaded quote tells us
+  // the session everyone is currently in.
+  const currentStatus = Object.values(quotes).find(Boolean)?.status || null;
+  const showPreMkt = currentStatus === 'pre-market';
+  const showAfterHrs = currentStatus === 'after-hours';
+
+  // Default to sorting by whichever session is live (or most recently was),
+  // ascending, until the user picks a column themselves.
+  const defaultSortKey = showPreMkt ? 'preMkt' : showAfterHrs ? 'afterHrs' : 'today';
+  const sort = manualSort || { key: defaultSortKey, direction: 'asc' };
+
   const toggleSort = (key) => {
-    setSort((previous) =>
-      previous.key === key
-        ? { key, direction: previous.direction === 'asc' ? 'desc' : 'asc' }
-        : { key, direction: 'asc' },
-    );
+    setManualSort((previous) => {
+      const base = previous || { key: defaultSortKey, direction: 'asc' };
+      return base.key === key
+        ? { key, direction: base.direction === 'asc' ? 'desc' : 'asc' }
+        : { key, direction: 'asc' };
+    });
   };
 
   const sortedSymbols = useMemo(() => {
@@ -786,11 +795,6 @@ function ListDetail({
     return decorated.map((d) => d.symbol);
   }, [list.symbols, list.refs, quotes, sort]);
 
-  // All US-listed stocks share one market clock, so any loaded quote tells us
-  // the session everyone is currently in.
-  const currentStatus = Object.values(quotes).find(Boolean)?.status || null;
-  const showPreMkt = currentStatus === 'pre-market';
-  const showAfterHrs = currentStatus === 'after-hours';
   const visibleColumns = SORTABLE_COLUMNS.filter(
     (column) =>
       (column.key !== 'preMkt' || showPreMkt) &&
@@ -1014,12 +1018,9 @@ function ListDetail({
                     <td className={percentClassName(refToPercent(quote, list.refs?.[symbol]))}>
                       {formatPercent(refToPercent(quote, list.refs?.[symbol]))}
                     </td>
+                    <td>{quote ? formatPrice(quote.regularMarketPrice, quote.currency) : '…'}</td>
                     <td className={quote ? percentClassName(regularSessionPercent(quote)) : ''}>
-                      {!quote
-                        ? '…'
-                        : quote.status === 'pre-market'
-                          ? '—'
-                          : formatPercent(regularSessionPercent(quote))}
+                      {quote ? formatPercent(regularSessionPercent(quote)) : '…'}
                     </td>
                     {showPreMkt ? (
                       <td className={quote ? percentClassName(quote.preMarketChangePercent) : ''}>
