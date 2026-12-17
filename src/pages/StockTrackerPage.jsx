@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import styles from './StockTrackerPage.module.css';
 
@@ -125,6 +125,21 @@ function percentClassName(value) {
   return value > 0 ? styles.positive : value < 0 ? styles.negative : '';
 }
 
+function formatRelativeTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  const diffMs = Date.now() - date.getTime();
+  if (!Number.isFinite(diffMs)) return '';
+
+  const minutes = Math.round(diffMs / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.round(hours / 24);
+  return `${days}d ago`;
+}
+
 async function callStocksApi(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: 'same-origin' });
   const body = await response.json().catch(() => ({}));
@@ -196,6 +211,25 @@ function PasscodeGate({ onLoggedIn }) {
   );
 }
 
+const SESSION_COLORS = { pre: '#f59e0b', regular: '#1d4ed8', post: '#7c3aed' };
+const sessionColor = (session) => SESSION_COLORS[session] || SESSION_COLORS.regular;
+
+function splitIntoSessionSegments(points) {
+  const segments = [];
+  let current = { session: points[0].session, points: [points[0]] };
+  for (let i = 1; i < points.length; i += 1) {
+    const point = points[i];
+    if (point.session !== current.session) {
+      segments.push(current);
+      current = { session: point.session, points: [points[i - 1], point] };
+    } else {
+      current.points.push(point);
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
 function IntradayChart({ points, previousClose }) {
   const width = 600;
   const height = 220;
@@ -220,21 +254,8 @@ function IntradayChart({ points, previousClose }) {
     padding.left +
     (index / (points.length - 1)) * (width - padding.left - padding.right);
 
-  const segments = [];
-  let current = { session: points[0].session, points: [points[0]] };
-  for (let i = 1; i < points.length; i += 1) {
-    const point = points[i];
-    if (point.session !== current.session) {
-      segments.push(current);
-      current = { session: point.session, points: [points[i - 1], point] };
-    } else {
-      current.points.push(point);
-    }
-  }
-  segments.push(current);
-
-  const colorFor = (session) =>
-    session === 'pre' ? '#f59e0b' : session === 'post' ? '#7c3aed' : '#1d4ed8';
+  const segments = splitIntoSessionSegments(points);
+  const presentSessions = new Set(segments.map((segment) => segment.session));
 
   return (
     <div className={styles.chartWrap}>
@@ -278,7 +299,7 @@ function IntradayChart({ points, previousClose }) {
               key={`${segment.session}-${index}`}
               d={path}
               fill="none"
-              stroke={colorFor(segment.session)}
+              stroke={sessionColor(segment.session)}
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -287,17 +308,56 @@ function IntradayChart({ points, previousClose }) {
         })}
       </svg>
       <div className={styles.chartLegend}>
-        <span className={styles.legendItem}>
-          <i style={{ background: colorFor('pre') }} /> Pre-Market
-        </span>
-        <span className={styles.legendItem}>
-          <i style={{ background: colorFor('regular') }} /> Regular Session
-        </span>
-        <span className={styles.legendItem}>
-          <i style={{ background: colorFor('post') }} /> After-Hours
-        </span>
+        {presentSessions.has('pre') ? (
+          <span className={styles.legendItem}>
+            <i style={{ background: sessionColor('pre') }} /> Pre-Market
+          </span>
+        ) : null}
+        {presentSessions.has('regular') ? (
+          <span className={styles.legendItem}>
+            <i style={{ background: sessionColor('regular') }} /> Regular Session
+          </span>
+        ) : null}
+        {presentSessions.has('post') ? (
+          <span className={styles.legendItem}>
+            <i style={{ background: sessionColor('post') }} /> After-Hours
+          </span>
+        ) : null}
       </div>
     </div>
+  );
+}
+
+function NewsFeed({ articles, emptyText, showTickerBadges }) {
+  if (articles === null || articles === undefined) {
+    return <p className={styles.muted}>Loading news…</p>;
+  }
+  if (articles.length === 0) {
+    return <p className={styles.muted}>{emptyText}</p>;
+  }
+  return (
+    <ul className={styles.newsList}>
+      {articles.map((article) => (
+        <li key={article.uuid || article.link}>
+          <a
+            href={article.link}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={styles.newsLink}
+          >
+            {article.title}
+          </a>
+          <span className={styles.newsMeta}>
+            {article.publisher}
+            {article.publisher ? ' · ' : ''}
+            {formatRelativeTime(article.publishedAt)}
+            {showTickerBadges && article.matchedSymbols?.length
+              ? ` · ${article.matchedSymbols.join(', ')}`
+              : ''}
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -307,6 +367,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
   const [loadingQuote, setLoadingQuote] = useState(true);
   const [chartPoints, setChartPoints] = useState(null);
   const [chartMeta, setChartMeta] = useState(null);
+  const [newsArticles, setNewsArticles] = useState(null);
   const [newListName, setNewListName] = useState('');
 
   useEffect(() => {
@@ -316,6 +377,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
     setQuote(null);
     setChartPoints(null);
     setChartMeta(null);
+    setNewsArticles(null);
 
     callStocksApi(`/api/stocks-quote?symbols=${encodeURIComponent(symbol)}`)
       .then((body) => {
@@ -342,6 +404,14 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
       })
       .catch(() => {
         if (!cancelled) setChartPoints([]);
+      });
+
+    callStocksApi(`/api/stocks-news?symbol=${encodeURIComponent(symbol)}`)
+      .then((body) => {
+        if (!cancelled) setNewsArticles(body?.articles || []);
+      })
+      .catch(() => {
+        if (!cancelled) setNewsArticles([]);
       });
 
     return () => {
@@ -452,6 +522,11 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
               <p className={styles.muted}>Loading chart…</p>
             )}
 
+            <div className={styles.newsSection}>
+              <span className={styles.statLabel}>Latest News (last 36h)</span>
+              <NewsFeed articles={newsArticles} emptyText="No recent news found." />
+            </div>
+
             <div className={styles.saveSection}>
               <span className={styles.statLabel}>Save to a list</span>
               <div className={styles.listChips}>
@@ -494,6 +569,58 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
         ) : null}
       </div>
     </div>
+  );
+}
+
+function MiniSparkline({ points, previousClose }) {
+  const width = 90;
+  const height = 28;
+
+  if (!points || points.length < 2) {
+    return <span className={styles.muted}>—</span>;
+  }
+
+  const prices = points.map((point) => point.price);
+  if (typeof previousClose === 'number') {
+    prices.push(previousClose);
+  }
+  const minPrice = Math.min(...prices);
+  const maxPrice = Math.max(...prices);
+  const span = Math.max(maxPrice - minPrice, maxPrice * 0.002 || 0.5);
+  const yFor = (price) => height - ((price - minPrice) / span) * height;
+  const xFor = (index) => (index / (points.length - 1)) * width;
+
+  const segments = splitIntoSessionSegments(points);
+
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      className={styles.sparkline}
+      role="img"
+      aria-label="Intraday trend"
+    >
+      {segments.map((segment, index) => {
+        const path = segment.points
+          .map((point, pointIndex) => {
+            const globalIndex = points.indexOf(point);
+            const command = pointIndex === 0 ? 'M' : 'L';
+            return `${command}${xFor(globalIndex)},${yFor(point.price)}`;
+          })
+          .join(' ');
+        return (
+          <path
+            // eslint-disable-next-line react/no-array-index-key
+            key={`${segment.session}-${index}`}
+            d={path}
+            fill="none"
+            stroke={sessionColor(segment.session)}
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        );
+      })}
+    </svg>
   );
 }
 
@@ -558,6 +685,7 @@ function ListDetail({
   const [addValue, setAddValue] = useState('');
   const [sort, setSort] = useState({ key: null, direction: 'asc' });
   const [refPasteText, setRefPasteText] = useState('');
+  const [charts, setCharts] = useState({});
   const refreshTimer = useRef(null);
 
   const toggleSort = (key) => {
@@ -635,11 +763,25 @@ function ListDetail({
       .finally(() => setLoading(false));
   }, [list.symbols]);
 
+  const loadCharts = useCallback(() => {
+    if (!list.symbols.length) {
+      setCharts({});
+      return;
+    }
+
+    callStocksApi(
+      `/api/stocks-chart-batch?symbols=${encodeURIComponent(list.symbols.join(','))}`,
+    )
+      .then((body) => setCharts(body?.charts || {}))
+      .catch(() => {});
+  }, [list.symbols]);
+
   useEffect(() => {
     refresh();
+    loadCharts();
     refreshTimer.current = window.setInterval(refresh, 30000);
     return () => window.clearInterval(refreshTimer.current);
-  }, [refresh]);
+  }, [refresh, loadCharts]);
 
   return (
     <div className={styles.section}>
@@ -648,7 +790,15 @@ function ListDetail({
           ← All lists
         </button>
         <h2>{list.name}</h2>
-        <button type="button" className={styles.linkButton} onClick={refresh} disabled={loading}>
+        <button
+          type="button"
+          className={styles.linkButton}
+          onClick={() => {
+            refresh();
+            loadCharts();
+          }}
+          disabled={loading}
+        >
           {loading ? 'Refreshing…' : 'Refresh'}
         </button>
       </div>
@@ -707,19 +857,19 @@ function ListDetail({
             <thead>
               <tr>
                 {visibleColumns.map((column) => (
-                  <th
-                    key={column.key}
-                    className={column.key === 'symbol' ? styles.stickyCol : undefined}
-                  >
-                    <button
-                      type="button"
-                      className={styles.sortButton}
-                      onClick={() => toggleSort(column.key)}
-                    >
-                      {column.label}
-                      {sort.key === column.key ? (sort.direction === 'asc' ? ' ▲' : ' ▼') : ''}
-                    </button>
-                  </th>
+                  <Fragment key={column.key}>
+                    <th className={column.key === 'symbol' ? styles.stickyCol : undefined}>
+                      <button
+                        type="button"
+                        className={styles.sortButton}
+                        onClick={() => toggleSort(column.key)}
+                      >
+                        {column.label}
+                        {sort.key === column.key ? (sort.direction === 'asc' ? ' ▲' : ' ▼') : ''}
+                      </button>
+                    </th>
+                    {column.key === 'price' ? <th>Trend</th> : null}
+                  </Fragment>
                 ))}
                 <th aria-label="Remove" />
               </tr>
@@ -749,6 +899,12 @@ function ListDetail({
                       ) : null}
                     </td>
                     <td>{quote ? formatPrice(quote.livePrice, quote.currency) : '…'}</td>
+                    <td>
+                      <MiniSparkline
+                        points={charts[symbol]?.points}
+                        previousClose={charts[symbol]?.previousClose}
+                      />
+                    </td>
                     <td>
                       <input
                         key={`${symbol}-${list.refs?.[symbol] ?? ''}`}
@@ -842,6 +998,14 @@ export default function StockTrackerPage() {
   const [focusedSymbol, setFocusedSymbol] = useState(null);
   const [lists, setLists] = useState(() => readLists());
   const [activeListId, setActiveListId] = useState(null);
+  const [globalNews, setGlobalNews] = useState(null);
+  const [watchlistNews, setWatchlistNews] = useState(null);
+
+  const allTickers = useMemo(
+    () => [...new Set(lists.flatMap((list) => list.symbols))],
+    [lists],
+  );
+  const allTickersKey = allTickers.join(',');
 
   useEffect(() => {
     let cancelled = false;
@@ -873,6 +1037,42 @@ export default function StockTrackerPage() {
   useEffect(() => {
     writeLists(lists);
   }, [lists]);
+
+  useEffect(() => {
+    if (authState !== 'in') return;
+    let cancelled = false;
+    setGlobalNews(null);
+    callStocksApi('/api/stocks-news-global')
+      .then((body) => {
+        if (!cancelled) setGlobalNews(body?.articles || []);
+      })
+      .catch(() => {
+        if (!cancelled) setGlobalNews([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState]);
+
+  useEffect(() => {
+    if (authState !== 'in') return;
+    if (!allTickers.length) {
+      setWatchlistNews([]);
+      return undefined;
+    }
+    let cancelled = false;
+    setWatchlistNews(null);
+    callStocksApi(`/api/stocks-news-watchlist?symbols=${encodeURIComponent(allTickersKey)}`)
+      .then((body) => {
+        if (!cancelled) setWatchlistNews(body?.articles || []);
+      })
+      .catch(() => {
+        if (!cancelled) setWatchlistNews([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState, allTickersKey]);
 
   const handleLookup = (event) => {
     event.preventDefault();
@@ -1043,6 +1243,35 @@ export default function StockTrackerPage() {
               ))}
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {tab === 'lookup' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Global Market News</h2>
+          <p className={styles.muted}>
+            Top headlines from the S&amp;P 500, Dow, and Nasdaq - big market drivers
+            like Fed moves, jobs reports, and inflation data, from the last 36 hours.
+          </p>
+          <NewsFeed articles={globalNews} emptyText="No market-moving news in the last 36 hours." />
+        </div>
+      ) : null}
+
+      {tab === 'lookup' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Your Tickers' News</h2>
+          <p className={styles.muted}>
+            {allTickers.length
+              ? `News from the last 36 hours for the ${allTickers.length} ticker${
+                  allTickers.length === 1 ? '' : 's'
+                } across your lists.`
+              : 'Save some tickers to a list to see their news here.'}
+          </p>
+          <NewsFeed
+            articles={watchlistNews}
+            emptyText="No recent news for your tickers in the last 36 hours."
+            showTickerBadges
+          />
         </div>
       ) : null}
 
