@@ -50,9 +50,27 @@ const app = (
   </React.StrictMode>
 );
 
-if (rootElement.hasChildNodes()) {
+// The server only ships pre-rendered markup matching the client's first
+// render for these paths; every other path (home's own pre-render included
+// as a fallback shell) must do a plain client render instead of hydrating,
+// or React throws a hydration mismatch when the matched route differs.
+const prerenderedPaths = new Set([
+  '/',
+  '/ai-chat',
+  '/resume',
+  '/projects',
+  '/projects/instagram-automation',
+  '/projects/neuroscience-research',
+  '/projects/personal-website-ai-assistant',
+  '/projects/product-management-data-ai',
+  '/projects/twitter-automation',
+]);
+const entryPathname = window.location.pathname.replace(/\/+$/, '') || '/';
+
+if (rootElement.hasChildNodes() && prerenderedPaths.has(entryPathname)) {
   hydrateRoot(rootElement, app);
 } else {
+  rootElement.innerHTML = '';
   createRoot(rootElement).render(app);
 }
 
