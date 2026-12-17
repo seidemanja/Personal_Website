@@ -90,41 +90,25 @@
   cursor: default;
 }
 
-.refPasteBox {
-  margin-bottom: 14px;
-  font-size: 0.9rem;
+.reorderControls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 
-.refPasteBox summary {
-  cursor: pointer;
-  color: #1d4ed8;
-  font-weight: 600;
-}
-
-.refPasteInput {
-  display: block;
-  width: 100%;
-  margin: 8px 0;
-  padding: 8px 10px;
+.reorderArrow {
   border: 1px solid #d1d5db;
-  border-radius: 8px;
-  font-size: 0.9rem;
-  min-height: 60px;
-  resize: vertical;
-}
-
-.refPasteBox button {
-  padding: 8px 12px;
-  border: none;
-  border-radius: 8px;
-  background: #1d4ed8;
-  color: #fff;
-  font-weight: 600;
+  border-radius: 4px;
+  background: #fff;
+  font-size: 0.65rem;
+  line-height: 1;
+  padding: 2px 4px;
   cursor: pointer;
 }
 
-.refPasteBox button:disabled {
-  opacity: 0.5;
+.reorderArrow:disabled {
+  opacity: 0.3;
   cursor: default;
 }
 

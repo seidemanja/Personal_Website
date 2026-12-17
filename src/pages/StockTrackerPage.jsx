@@ -1,9 +1,10 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import styles from './StockTrackerPage.module.css';
 
 const LISTS_STORAGE_KEY = 'stocksApp.lists.v1';
 const REF_SEED_KEY = 'stocksApp.refsSeeded.v1';
+const COLUMN_ORDER_KEY = 'stocksApp.columnOrder.v1';
 
 // One-time starter Ref values for a list named "List 1" - only fills symbols
 // that don't already have a Ref set, and only ever runs once (tracked by
@@ -43,6 +44,7 @@ const STATUS_LABELS = {
 const SORTABLE_COLUMNS = [
   { key: 'symbol', label: 'Symbol', get: (symbol) => symbol },
   { key: 'price', label: 'Price', get: (symbol, quote) => quote?.livePrice },
+  { key: 'trend', label: 'Trend', sortable: false },
   { key: 'ref', label: 'Ref', get: (symbol, quote, refs) => refs?.[symbol] },
   {
     key: 'refPercent',
@@ -90,22 +92,32 @@ function refToPercent(quote, ref) {
   return ((ref - quote.livePrice) / quote.livePrice) * 100;
 }
 
-function parseRefPaste(text) {
-  const refs = {};
-  text
-    .split(/[,\n]/)
-    .map((piece) => piece.trim())
-    .filter(Boolean)
-    .forEach((piece) => {
-      const [rawSymbol, rawValue] = piece.split(':');
-      if (!rawSymbol || rawValue === undefined) return;
-      const symbol = rawSymbol.trim().toUpperCase();
-      const value = Number(rawValue.trim());
-      if (symbol && Number.isFinite(value)) {
-        refs[symbol] = value;
-      }
-    });
-  return refs;
+// The list's columns, in the order they should render - everything except
+// "symbol" (always pinned first) and the trailing remove button. Persisted
+// across all lists as the user's chosen default.
+const REORDERABLE_COLUMN_KEYS = SORTABLE_COLUMNS.filter((c) => c.key !== 'symbol').map(
+  (c) => c.key,
+);
+
+function loadColumnOrder() {
+  try {
+    const raw = window.localStorage.getItem(COLUMN_ORDER_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!Array.isArray(parsed)) return REORDERABLE_COLUMN_KEYS;
+    const valid = parsed.filter((key) => REORDERABLE_COLUMN_KEYS.includes(key));
+    const missing = REORDERABLE_COLUMN_KEYS.filter((key) => !valid.includes(key));
+    return [...valid, ...missing];
+  } catch {
+    return REORDERABLE_COLUMN_KEYS;
+  }
+}
+
+function saveColumnOrder(order) {
+  try {
+    window.localStorage.setItem(COLUMN_ORDER_KEY, JSON.stringify(order));
+  } catch {
+    // ignore - reordering just won't persist
+  }
 }
 
 function seedDefaultRefs(lists) {
@@ -737,10 +749,63 @@ function ListDetail({
   const [error, setError] = useState('');
   const [addValue, setAddValue] = useState('');
   const [manualSort, setManualSort] = useState(null);
-  const [refPasteText, setRefPasteText] = useState('');
   const [charts, setCharts] = useState({});
   const [refUiState, setRefUiState] = useState({});
+  const [columnOrder, setColumnOrder] = useState(() => loadColumnOrder());
+  const [reorderMode, setReorderMode] = useState(false);
   const refreshTimer = useRef(null);
+  const refCellNodes = useRef({});
+
+  // A hidden extended-hours column shouldn't count as a neighbor when reordering -
+  // skip past it to the next column that's actually on screen.
+  const isColumnVisible = (key) => {
+    if (key === 'preMkt') return showPreMkt;
+    if (key === 'afterHrs') return showAfterHrs;
+    return true;
+  };
+
+  const moveColumn = (key, direction) => {
+    setColumnOrder((previous) => {
+      const index = previous.indexOf(key);
+      if (index === -1) return previous;
+      let target = index + direction;
+      while (target >= 0 && target < previous.length && !isColumnVisible(previous[target])) {
+        target += direction;
+      }
+      if (target < 0 || target >= previous.length) return previous;
+      const next = [...previous];
+      [next[index], next[target]] = [next[target], next[index]];
+      saveColumnOrder(next);
+      return next;
+    });
+  };
+
+  // Close an unconfirmed Ref "Edit" button when the user taps/clicks anywhere
+  // else, instead of leaving it stuck open.
+  useEffect(() => {
+    const confirmSymbols = Object.keys(refUiState).filter(
+      (symbol) => refUiState[symbol] === 'confirm',
+    );
+    if (!confirmSymbols.length) return undefined;
+
+    const handlePointerDown = (event) => {
+      setRefUiState((previous) => {
+        let changed = false;
+        const next = { ...previous };
+        confirmSymbols.forEach((symbol) => {
+          const node = refCellNodes.current[symbol];
+          if (next[symbol] === 'confirm' && (!node || !node.contains(event.target))) {
+            delete next[symbol];
+            changed = true;
+          }
+        });
+        return changed ? next : previous;
+      });
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [refUiState]);
 
   // All US-listed stocks share one market clock, so any loaded quote tells us
   // the session everyone is currently in.
@@ -795,7 +860,11 @@ function ListDetail({
     return decorated.map((d) => d.symbol);
   }, [list.symbols, list.refs, quotes, sort]);
 
-  const visibleColumns = SORTABLE_COLUMNS.filter(
+  const symbolColumn = SORTABLE_COLUMNS.find((c) => c.key === 'symbol');
+  const orderedColumns = columnOrder
+    .map((key) => SORTABLE_COLUMNS.find((c) => c.key === key))
+    .filter(Boolean);
+  const visibleColumns = [symbolColumn, ...orderedColumns].filter(
     (column) =>
       (column.key !== 'preMkt' || showPreMkt) &&
       (column.key !== 'afterHrs' || showAfterHrs),
@@ -885,30 +954,17 @@ function ListDetail({
         </button>
       </form>
 
-      <details className={styles.refPasteBox}>
-        <summary>Paste Ref values</summary>
-        <textarea
-          className={styles.refPasteInput}
-          placeholder="AAPL:150, MSFT: 300"
-          value={refPasteText}
-          onChange={(event) => setRefPasteText(event.target.value)}
-        />
+      {error ? <p className={styles.pinError}>{error}</p> : null}
+
+      {list.symbols.length > 0 ? (
         <button
           type="button"
-          onClick={() => {
-            const parsed = parseRefPaste(refPasteText);
-            if (Object.keys(parsed).length) {
-              onSetRefs(parsed);
-              setRefPasteText('');
-            }
-          }}
-          disabled={!refPasteText.trim()}
+          className={styles.linkButton}
+          onClick={() => setReorderMode((previous) => !previous)}
         >
-          Apply
+          {reorderMode ? 'Done reordering' : 'Reorder columns'}
         </button>
-      </details>
-
-      {error ? <p className={styles.pinError}>{error}</p> : null}
+      ) : null}
 
       {list.symbols.length === 0 ? (
         <p className={styles.muted}>No symbols in this list yet.</p>
@@ -917,9 +973,36 @@ function ListDetail({
           <table className={styles.table}>
             <thead>
               <tr>
-                {visibleColumns.map((column) => (
-                  <Fragment key={column.key}>
-                    <th className={column.key === 'symbol' ? styles.stickyCol : undefined}>
+                {visibleColumns.map((column, index) => (
+                  <th
+                    key={column.key}
+                    className={column.key === 'symbol' ? styles.stickyCol : undefined}
+                  >
+                    {reorderMode && column.key !== 'symbol' ? (
+                      <div className={styles.reorderControls}>
+                        <button
+                          type="button"
+                          className={styles.reorderArrow}
+                          disabled={index <= 1}
+                          onClick={() => moveColumn(column.key, -1)}
+                          aria-label={`Move ${column.label} left`}
+                        >
+                          ◀
+                        </button>
+                        <span>{column.label}</span>
+                        <button
+                          type="button"
+                          className={styles.reorderArrow}
+                          disabled={index >= visibleColumns.length - 1}
+                          onClick={() => moveColumn(column.key, 1)}
+                          aria-label={`Move ${column.label} right`}
+                        >
+                          ▶
+                        </button>
+                      </div>
+                    ) : column.sortable === false ? (
+                      column.label
+                    ) : (
                       <button
                         type="button"
                         className={styles.sortButton}
@@ -928,9 +1011,8 @@ function ListDetail({
                         {column.label}
                         {sort.key === column.key ? (sort.direction === 'asc' ? ' ▲' : ' ▼') : ''}
                       </button>
-                    </th>
-                    {column.key === 'price' ? <th>Trend</th> : null}
-                  </Fragment>
+                    )}
+                  </th>
                 ))}
                 <th aria-label="Remove" />
               </tr>
@@ -939,120 +1021,186 @@ function ListDetail({
               {sortedSymbols.map((symbol) => {
                 const quote = quotes[symbol];
                 const status = quote ? STATUS_LABELS[quote.status] : null;
+
+                const renderCell = (key) => {
+                  switch (key) {
+                    case 'symbol':
+                      return (
+                        <td key={key} className={styles.stickyCol}>
+                          <button
+                            type="button"
+                            className={styles.linkButton}
+                            onClick={() => onOpenSymbol(symbol)}
+                          >
+                            {symbol}
+                          </button>
+                          {quote?.status === 'pre-market' ? (
+                            <span className={styles.compactStatusPre}>PRE</span>
+                          ) : quote?.status === 'after-hours' ? (
+                            <span className={styles.compactStatusPost}>POST</span>
+                          ) : quote?.status === 'open' ? (
+                            <span className={styles.compactStatusOpen}>OPEN</span>
+                          ) : status ? (
+                            <span
+                              className={`${styles.statusDotLabel} ${styles[status.className]}`}
+                            >
+                              {status.label}
+                            </span>
+                          ) : null}
+                        </td>
+                      );
+                    case 'price':
+                      return (
+                        <td key={key}>
+                          {quote ? formatPrice(quote.livePrice, quote.currency) : '…'}
+                        </td>
+                      );
+                    case 'trend':
+                      return (
+                        <td key={key}>
+                          <MiniSparkline
+                            points={charts[symbol]?.points}
+                            previousClose={charts[symbol]?.previousClose}
+                          />
+                        </td>
+                      );
+                    case 'ref':
+                      return (
+                        <td
+                          key={key}
+                          ref={(node) => {
+                            refCellNodes.current[symbol] = node;
+                          }}
+                        >
+                          {refUiState[symbol] === 'editing' ? (
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              className={styles.refInput}
+                              autoFocus
+                              defaultValue={list.refs?.[symbol] ?? ''}
+                              placeholder="—"
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') event.target.blur();
+                              }}
+                              onBlur={(event) => {
+                                const raw = event.target.value.trim();
+                                const value = Number(raw);
+                                if (raw && Number.isFinite(value)) {
+                                  onSetRefs({ [symbol]: value });
+                                } else if (!raw && symbol in (list.refs || {})) {
+                                  onSetRefs({ [symbol]: undefined });
+                                }
+                                setRefUiState((previous) => {
+                                  const next = { ...previous };
+                                  delete next[symbol];
+                                  return next;
+                                });
+                              }}
+                            />
+                          ) : refUiState[symbol] === 'confirm' ? (
+                            <button
+                              type="button"
+                              className={styles.refEditButton}
+                              onClick={() =>
+                                setRefUiState((previous) => ({ ...previous, [symbol]: 'editing' }))
+                              }
+                            >
+                              Edit
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className={styles.refLockedValue}
+                              onClick={() =>
+                                setRefUiState((previous) => ({ ...previous, [symbol]: 'confirm' }))
+                              }
+                            >
+                              {typeof list.refs?.[symbol] === 'number' ? list.refs[symbol] : '—'}
+                            </button>
+                          )}
+                        </td>
+                      );
+                    case 'refPercent':
+                      return (
+                        <td
+                          key={key}
+                          className={percentClassName(refToPercent(quote, list.refs?.[symbol]))}
+                        >
+                          {formatPercent(refToPercent(quote, list.refs?.[symbol]))}
+                        </td>
+                      );
+                    case 'regPrice':
+                      return (
+                        <td key={key}>
+                          {quote ? formatPrice(quote.regularMarketPrice, quote.currency) : '…'}
+                        </td>
+                      );
+                    case 'today':
+                      return (
+                        <td
+                          key={key}
+                          className={quote ? percentClassName(regularSessionPercent(quote)) : ''}
+                        >
+                          {quote ? formatPercent(regularSessionPercent(quote)) : '…'}
+                        </td>
+                      );
+                    case 'preMkt':
+                      return (
+                        <td
+                          key={key}
+                          className={quote ? percentClassName(quote.preMarketChangePercent) : ''}
+                        >
+                          {quote && typeof quote.preMarketPrice === 'number'
+                            ? `${formatPrice(quote.preMarketPrice, quote.currency)} (${formatPercent(
+                                quote.preMarketChangePercent,
+                              )})`
+                            : '—'}
+                        </td>
+                      );
+                    case 'afterHrs':
+                      return (
+                        <td
+                          key={key}
+                          className={quote ? percentClassName(quote.postMarketChangePercent) : ''}
+                        >
+                          {quote && typeof quote.postMarketPrice === 'number'
+                            ? `${formatPrice(quote.postMarketPrice, quote.currency)} (${formatPercent(
+                                quote.postMarketChangePercent,
+                              )})`
+                            : '—'}
+                        </td>
+                      );
+                    case 'prevClose':
+                      return (
+                        <td key={key}>
+                          {quote ? formatPrice(quote.previousClose, quote.currency) : '…'}
+                        </td>
+                      );
+                    case 'pe':
+                      return (
+                        <td key={key}>
+                          {quote && typeof quote.trailingPE === 'number'
+                            ? quote.trailingPE.toFixed(2)
+                            : '—'}
+                        </td>
+                      );
+                    case 'divYield':
+                      return (
+                        <td key={key}>
+                          {quote && typeof quote.dividendYieldPercent === 'number'
+                            ? `${quote.dividendYieldPercent.toFixed(2)}%`
+                            : '—'}
+                        </td>
+                      );
+                    default:
+                      return <td key={key} />;
+                  }
+                };
+
                 return (
                   <tr key={symbol}>
-                    <td className={styles.stickyCol}>
-                      <button
-                        type="button"
-                        className={styles.linkButton}
-                        onClick={() => onOpenSymbol(symbol)}
-                      >
-                        {symbol}
-                      </button>
-                      {quote?.status === 'pre-market' ? (
-                        <span className={styles.compactStatusPre}>PRE</span>
-                      ) : quote?.status === 'after-hours' ? (
-                        <span className={styles.compactStatusPost}>POST</span>
-                      ) : quote?.status === 'open' ? (
-                        <span className={styles.compactStatusOpen}>OPEN</span>
-                      ) : status ? (
-                        <span className={`${styles.statusDotLabel} ${styles[status.className]}`}>
-                          {status.label}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td>{quote ? formatPrice(quote.livePrice, quote.currency) : '…'}</td>
-                    <td>
-                      <MiniSparkline
-                        points={charts[symbol]?.points}
-                        previousClose={charts[symbol]?.previousClose}
-                      />
-                    </td>
-                    <td>
-                      {refUiState[symbol] === 'editing' ? (
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          className={styles.refInput}
-                          autoFocus
-                          defaultValue={list.refs?.[symbol] ?? ''}
-                          placeholder="—"
-                          onKeyDown={(event) => {
-                            if (event.key === 'Enter') event.target.blur();
-                          }}
-                          onBlur={(event) => {
-                            const raw = event.target.value.trim();
-                            const value = Number(raw);
-                            if (raw && Number.isFinite(value)) {
-                              onSetRefs({ [symbol]: value });
-                            } else if (!raw && symbol in (list.refs || {})) {
-                              onSetRefs({ [symbol]: undefined });
-                            }
-                            setRefUiState((previous) => {
-                              const next = { ...previous };
-                              delete next[symbol];
-                              return next;
-                            });
-                          }}
-                        />
-                      ) : refUiState[symbol] === 'confirm' ? (
-                        <button
-                          type="button"
-                          className={styles.refEditButton}
-                          onClick={() =>
-                            setRefUiState((previous) => ({ ...previous, [symbol]: 'editing' }))
-                          }
-                        >
-                          Edit
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className={styles.refLockedValue}
-                          onClick={() =>
-                            setRefUiState((previous) => ({ ...previous, [symbol]: 'confirm' }))
-                          }
-                        >
-                          {typeof list.refs?.[symbol] === 'number' ? list.refs[symbol] : '—'}
-                        </button>
-                      )}
-                    </td>
-                    <td className={percentClassName(refToPercent(quote, list.refs?.[symbol]))}>
-                      {formatPercent(refToPercent(quote, list.refs?.[symbol]))}
-                    </td>
-                    <td>{quote ? formatPrice(quote.regularMarketPrice, quote.currency) : '…'}</td>
-                    <td className={quote ? percentClassName(regularSessionPercent(quote)) : ''}>
-                      {quote ? formatPercent(regularSessionPercent(quote)) : '…'}
-                    </td>
-                    {showPreMkt ? (
-                      <td className={quote ? percentClassName(quote.preMarketChangePercent) : ''}>
-                        {quote && typeof quote.preMarketPrice === 'number'
-                          ? `${formatPrice(quote.preMarketPrice, quote.currency)} (${formatPercent(
-                              quote.preMarketChangePercent,
-                            )})`
-                          : '—'}
-                      </td>
-                    ) : null}
-                    {showAfterHrs ? (
-                      <td className={quote ? percentClassName(quote.postMarketChangePercent) : ''}>
-                        {quote && typeof quote.postMarketPrice === 'number'
-                          ? `${formatPrice(quote.postMarketPrice, quote.currency)} (${formatPercent(
-                              quote.postMarketChangePercent,
-                            )})`
-                          : '—'}
-                      </td>
-                    ) : null}
-                    <td>{quote ? formatPrice(quote.previousClose, quote.currency) : '…'}</td>
-                    <td>
-                      {quote && typeof quote.trailingPE === 'number'
-                        ? quote.trailingPE.toFixed(2)
-                        : '—'}
-                    </td>
-                    <td>
-                      {quote && typeof quote.dividendYieldPercent === 'number'
-                        ? `${quote.dividendYieldPercent.toFixed(2)}%`
-                        : '—'}
-                    </td>
+                    {visibleColumns.map((column) => renderCell(column.key))}
                     <td>
                       <button
                         type="button"
