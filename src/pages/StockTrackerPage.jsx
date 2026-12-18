@@ -1694,6 +1694,31 @@ export default function StockTrackerPage() {
         </div>
       ) : null}
 
+      {tab === 'lookup' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Today's Key Takeaways</h2>
+          <p className={styles.muted}>
+            The handful of stories actually worth knowing about - big market-wide
+            drivers, or big moves in your watchlist tickers.
+          </p>
+          {truthPosts.length > 0 || newsDigest?.length ? (
+            <ul className={styles.digestList}>
+              {truthPosts.map(post => (
+                <li key={'truth-' + post.id}>
+                  <strong>Trump · Truth Social · {new Date(post.publishedAt).toLocaleDateString('en-US', {
+                    month: 'short', day: 'numeric', year: 'numeric', timeZone: 'America/Sao_Paulo',
+                  })}</strong>{' '}
+                  <a href={post.url} target="_blank" rel="noopener noreferrer">{post.summary}</a>
+                </li>
+              ))}
+              {(newsDigest || []).map((bullet, index) => <li key={index}>{bullet}</li>)}
+            </ul>
+          ) : newsDigest === null ? (
+            <p className={styles.muted}>Summarizing today's news…</p>
+          ) : <p className={styles.muted}>Nothing stands out right now.</p>}
+        </div>
+      ) : null}
+
       {tab === 'lookup' && truthPosts.length > 0 ? (
         <div className={styles.section}>
           <h2 className={styles.newsSectionHeading}>Social Media</h2>
@@ -1711,29 +1736,6 @@ export default function StockTrackerPage() {
               </li>
             ))}
           </ul>
-        </div>
-      ) : null}
-
-      {tab === 'lookup' ? (
-        <div className={styles.section}>
-          <h2 className={styles.newsSectionHeading}>Today's Key Takeaways</h2>
-          <p className={styles.muted}>
-            The handful of stories actually worth knowing about - big market-wide
-            drivers, or big moves in your watchlist tickers.
-          </p>
-          {truthPosts.length > 0 || newsDigest?.length ? (
-            <ul className={styles.digestList}>
-              {truthPosts.map(post => (
-                <li key={'truth-' + post.id}>
-                  <strong>Trump · Truth Social</strong>{' '}
-                  <a href={post.url} target="_blank" rel="noopener noreferrer">{post.summary}</a>
-                </li>
-              ))}
-              {(newsDigest || []).map((bullet, index) => <li key={index}>{bullet}</li>)}
-            </ul>
-          ) : newsDigest === null ? (
-            <p className={styles.muted}>Summarizing today's news…</p>
-          ) : <p className={styles.muted}>Nothing stands out right now.</p>}
         </div>
       ) : null}
 
