@@ -737,6 +737,8 @@ function ListsOverview({ lists, onOpen, onCreate }) {
 
 function ListDetail({
   list,
+  lists,
+  onSelectList,
   onBack,
   onRemoveSymbol,
   onDeleteList,
@@ -932,6 +934,22 @@ function ListDetail({
           {loading ? 'Refreshing…' : 'Refresh'}
         </button>
       </div>
+
+      {lists.length > 1 ? (
+        <nav className={styles.listSwitches} aria-label="Switch list">
+          {lists.map((item) => (
+            <button
+              type="button"
+              key={item.id}
+              className={`${styles.listChip} ${item.id === list.id ? styles.listChipActive : ''}`}
+              aria-current={item.id === list.id ? 'page' : undefined}
+              onClick={() => onSelectList(item.id)}
+            >
+              {item.name}
+            </button>
+          ))}
+        </nav>
+      ) : null}
 
       <form
         className={styles.newListForm}
@@ -1561,7 +1579,10 @@ export default function StockTrackerPage() {
 
       {tab === 'lists' && activeList ? (
         <ListDetail
+          key={activeList.id}
           list={activeList}
+          lists={lists}
+          onSelectList={setActiveListId}
           onBack={() => setActiveListId(null)}
           onRemoveSymbol={(symbol) => toggleSymbolInList(activeList.id, symbol)}
           onDeleteList={() => {

@@ -26,6 +26,17 @@ export async function searchNews(query, count) {
   }));
 }
 
+function isExcludedNews(article) {
+  const title = article.title || '';
+  const publisher = article.publisher || '';
+  return (
+    /motley fool/i.test(publisher) ||
+    title.includes('?') ||
+    /\b(?:opinion|op-ed|commentary|my take)\b/i.test(title) ||
+    /^(?:column|the column):/i.test(title)
+  );
+}
+
 // Merge several queries' results into one recency-sorted, deduped, time-windowed
 // list. Articles that came up for more than one query keep every symbol that
 // matched them, in `matchedSymbols`.
@@ -34,7 +45,7 @@ export function mergeArticles(resultsBySymbol, windowHours) {
 
   resultsBySymbol.forEach(({ symbol, articles }) => {
     articles.forEach((article) => {
-      if (!withinHours(article.publishedAt, windowHours)) return;
+      if (!withinHours(article.publishedAt, windowHours) || isExcludedNews(article)) return;
       const key = article.uuid || article.link;
       if (!key) return;
 

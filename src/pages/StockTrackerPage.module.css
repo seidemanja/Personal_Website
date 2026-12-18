@@ -473,8 +473,16 @@
   font-size: 1.1rem;
 }
 
+.listSwitches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
 .tableWrap {
-  overflow-x: auto;
+  max-height: 65vh;
+  overflow: auto;
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   background: #fff;
@@ -495,6 +503,10 @@
 }
 
 .table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #fff;
   color: #6b7280;
   font-size: 0.72rem;
   text-transform: uppercase;
@@ -521,7 +533,7 @@
 }
 
 thead .stickyCol {
-  z-index: 2;
+  z-index: 3;
   background: #fff;
 }
 
