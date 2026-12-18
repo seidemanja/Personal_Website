@@ -284,7 +284,10 @@ function splitIntoSessionSegments(points) {
   let current = { session: points[0].session, points: [points[0]] };
   for (let i = 1; i < points.length; i += 1) {
     const point = points[i];
-    if (point.session !== current.session) {
+    if (point.day && points[i - 1].day && point.day !== points[i - 1].day) {
+      segments.push(current);
+      current = { session: point.session, points: [point] };
+    } else if (point.session !== current.session) {
       segments.push(current);
       current = { session: point.session, points: [points[i - 1], point] };
     } else {
@@ -372,6 +375,11 @@ function IntradayChart({ points, previousClose }) {
           );
         })}
       </svg>
+      <div className={styles.chartDates}>
+        {[...new Set(points.map((point) => point.day))].filter(Boolean).map((day) => (
+          <span key={day}>{new Date(day + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })}</span>
+        ))}
+      </div>
       <div className={styles.chartLegend}>
         {presentSessions.has('pre') ? (
           <span className={styles.legendItem}>
@@ -497,6 +505,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
           <X size={18} />
         </button>
 
+        <div className={styles.overlayScroll}>
         {loadingQuote ? <p className={styles.muted}>Loading {symbol}…</p> : null}
         {quoteError ? <p className={styles.pinError}>{quoteError}</p> : null}
 
@@ -569,7 +578,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
                 </span>
               </div>
               <div>
-                <span className={styles.statLabel}>Dividend Yield</span>
+                <span className={styles.statLabel}>Dividend Yield (trailing)</span>
                 <span>
                   {typeof quote.dividendYieldPercent === 'number'
                     ? `${quote.dividendYieldPercent.toFixed(2)}%`
@@ -632,6 +641,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
             </div>
           </>
         ) : null}
+        </div>
       </div>
     </div>
   );
@@ -1257,6 +1267,8 @@ export default function StockTrackerPage() {
   const [globalNews, setGlobalNews] = useState(null);
   const [watchlistNews, setWatchlistNews] = useState(null);
   const [newsDigest, setNewsDigest] = useState(null);
+  const [economicEvents, setEconomicEvents] = useState(null);
+  const [calendarError, setCalendarError] = useState(false);
 
   const allTickers = useMemo(
     () => [...new Set(lists.flatMap((list) => list.symbols))],
@@ -1294,6 +1306,17 @@ export default function StockTrackerPage() {
   useEffect(() => {
     writeLists(lists);
   }, [lists]);
+
+  useEffect(() => {
+    if (authState !== 'in') return;
+    let cancelled = false;
+    setCalendarError(false);
+    setEconomicEvents(null);
+    callStocksApi('/api/stocks-news?calendar=1')
+      .then((body) => { if (!cancelled) setEconomicEvents(body?.events || []); })
+      .catch(() => { if (!cancelled) setCalendarError(true); });
+    return () => { cancelled = true; };
+  }, [authState]);
 
   useEffect(() => {
     if (authState !== 'in') return;
@@ -1538,6 +1561,29 @@ export default function StockTrackerPage() {
             </ul>
           )}
         </div>
+      ) : null}
+
+      {tab === 'lookup' ? (
+        <details className={styles.calendar}>
+          <summary>Upcoming Economic Events · 30 days</summary>
+          <p className={styles.muted}>US releases in Eastern time. Impact reflects typical market sensitivity.</p>
+          {calendarError ? <p className={styles.muted}>Could not load the calendar.</p> : economicEvents === null ? (
+            <p className={styles.muted}>Loading events…</p>
+          ) : economicEvents.length === 0 ? <p className={styles.muted}>No scheduled events found.</p> : (
+            <ul className={styles.calendarList}>
+              {economicEvents.map((item) => (
+                <li key={`${item.date}-${item.name}`}>
+                  <div className={styles.calendarTitle}>
+                    <a href={item.url} target="_blank" rel="noreferrer">{item.name}</a>
+                    <span className={item.impact === 'Very high' ? styles.impactVeryHigh : styles.impactHigh}>{item.impact} impact</span>
+                  </div>
+                  <span className={styles.muted}>{new Date(item.date + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })} · {item.time} ET · {item.source}</span>
+                  <p>{item.explanation}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
       ) : null}
 
       {tab === 'lookup' ? (

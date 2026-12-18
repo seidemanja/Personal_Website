@@ -1,5 +1,6 @@
 import { requireSession } from './_stocksAuth.js';
 import { searchNews, mergeArticles } from './_yahooNews.js';
+import { economicCalendar } from './_economicCalendar.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
 
 // The three major US indices - stories about broad market drivers (Fed moves,
@@ -165,6 +166,14 @@ export default async function handler(request, response) {
 
   if (!requireSession(request, response)) {
     return undefined;
+  }
+
+  if (request.query.calendar) {
+    try {
+      return response.status(200).json({ events: await economicCalendar() });
+    } catch {
+      return response.status(502).json({ error: 'Could not load economic calendar' });
+    }
   }
 
   if (request.query.digest) {

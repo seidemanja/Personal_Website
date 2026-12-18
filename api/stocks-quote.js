@@ -66,7 +66,13 @@ async function fetchQuote(symbol) {
     postMarketPrice: price.postMarketPrice ?? null,
     postMarketChangePercent: toPercent(price.postMarketChangePercent),
     trailingPE: summary.trailingPE ?? null,
-    dividendYieldPercent: toPercent(summary.dividendYield),
+    // Use trailing annual cash dividends to avoid treating a special payout
+    // as a recurring annual dividend (for example, PGR).
+    dividendYieldPercent:
+      Number.isFinite(summary.trailingAnnualDividendRate) && summary.trailingAnnualDividendRate >= 0 &&
+      Number.isFinite(price.regularMarketPrice) && price.regularMarketPrice > 0
+        ? (summary.trailingAnnualDividendRate / price.regularMarketPrice) * 100
+        : null,
   };
 }
 
