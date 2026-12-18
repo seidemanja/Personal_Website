@@ -50,12 +50,30 @@ export function parseSessionChart(result, symbol, now = Date.now()) {
     if (intervals.length && !window) continue;
     points.push({ t: ts * 1000, price, session: window?.session || 'regular', day: window?.day || dateFormatter.format(new Date(ts * 1000)) });
   }
-  const days = [...new Set(points.map(p => p.day))].sort().slice(-2);
-  const recent = points.filter(p => days.includes(p.day)).sort((a,b) => a.t - b.t);
-  const lastDay = days.at(-1);
-  const priorRegular = recent.filter(p => p.day !== lastDay && p.session === 'regular').at(-1);
-  const previousClose = meta.previousClose ?? meta.regularMarketPreviousClose ?? priorRegular?.price ?? null;
-  const active = intervals.find(p => now / 1000 >= p.start && now / 1000 < p.end);
+  const ordered = points.sort((a, b) => a.t - b.t);
+  const nowSec = now / 1000;
+  const active = intervals.find(p => nowSec >= p.start && nowSec < p.end);
+  const today = dateFormatter.format(new Date(now));
+  const regularDays = intervals
+    .filter(p => p.session === 'regular' && p.start <= nowSec)
+    .sort((a, b) => a.start - b.start);
+  const priorDay = regularDays.filter(p => p.day < today).at(-1)?.day;
+  let recent;
+  if (active?.session === 'pre') {
+    recent = ordered.filter(p =>
+      (p.day === priorDay && p.session === 'regular') ||
+      (p.day === active.day && p.session === 'pre'));
+  } else if (active?.session === 'regular') {
+    recent = ordered.filter(p => p.day === active.day && p.session === 'regular');
+  } else if (active?.session === 'post') {
+    recent = ordered.filter(p => p.day === active.day && p.session !== 'pre');
+  } else {
+    // Outside a session, keep the last completed regular and after-hours
+    // trading day. Never include that day's pre-market prices.
+    const lastDay = regularDays.at(-1)?.day || ordered.at(-1)?.day;
+    recent = ordered.filter(p => p.day === lastDay && p.session !== 'pre');
+  }
+  const previousClose = meta.previousClose ?? meta.regularMarketPreviousClose ?? null;
   const status = active?.session === 'pre' ? 'pre-market' : active?.session === 'post' ? 'after-hours' : active?.session === 'regular' ? 'open' : 'closed';
   return { symbol: meta.symbol || symbol.toUpperCase(), previousClose, currentStatus: status, points: recent };
 }
@@ -88,7 +106,7 @@ export async function fetchSessionChart(symbol) {
     };
   }
   if (!result) {
-    const error = new Error(payload?.chart?.error?.description || 'Symbol not found');
+    const error = new Error('Symbol not found');
     error.notFound = true;
     throw error;
   }
