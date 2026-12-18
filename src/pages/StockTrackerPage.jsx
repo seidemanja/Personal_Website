@@ -434,12 +434,43 @@ function NewsFeed({ articles, emptyText, showTickerBadges }) {
   );
 }
 
+const CHART_RANGES = [
+  ['today', 'Today'], ['5d', '5D'], ['1mo', '1M'], ['6mo', '6M'],
+  ['1y', '1Y'], ['5y', '5Y'], ['10y', '10Y'], ['max', 'Max'],
+];
+
+function HistoricalChart({ points }) {
+  if (!points || points.length < 2) return <p className={styles.chartEmpty}>No historical data available.</p>;
+  const low = Math.min(...points.map(p => p.price));
+  const high = Math.max(...points.map(p => p.price));
+  const span = high - low || Math.max(high * 0.002, 0.01);
+  const first = points[0].t;
+  const last = points.at(-1).t;
+  const x = t => 48 + (t - first) / (last - first || 1) * 540;
+  const y = price => 16 + (1 - (price - low) / span) * 188;
+  const path = points.map((p, i) => (i ? 'L' : 'M') + x(p.t) + ',' + y(p.price)).join(' ');
+  const label = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  return (
+    <div className={styles.chartWrap}>
+      <svg viewBox="0 0 600 220" className={styles.chartSvg} role="img" aria-label="Historical closing prices">
+        <text x="2" y="16" className={styles.chartRefLabel}>{formatPrice(high)}</text>
+        <text x="2" y="204" className={styles.chartRefLabel}>{formatPrice(low)}</text>
+        <path d={path} fill="none" stroke={SESSION_COLORS.regular} strokeWidth="2" strokeLinejoin="round" />
+      </svg>
+      <div className={styles.chartDates}><span>{label(first)}</span><span>{label(last)}</span></div>
+    </div>
+  );
+}
+
 function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
   const [quote, setQuote] = useState(null);
   const [quoteError, setQuoteError] = useState('');
   const [loadingQuote, setLoadingQuote] = useState(true);
   const [chartPoints, setChartPoints] = useState(null);
   const [chartMeta, setChartMeta] = useState(null);
+  const [chartRange, setChartRange] = useState('today');
+  const [historyPoints, setHistoryPoints] = useState(null);
+  const [historyError, setHistoryError] = useState(false);
   const [newsArticles, setNewsArticles] = useState(null);
   const [newListName, setNewListName] = useState('');
 
@@ -491,6 +522,17 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
       cancelled = true;
     };
   }, [symbol]);
+
+  useEffect(() => {
+    if (chartRange === 'today') return undefined;
+    let cancelled = false;
+    setHistoryPoints(null);
+    setHistoryError(false);
+    callStocksApi('/api/stocks-chart?symbol=' + encodeURIComponent(symbol) + '&range=' + chartRange)
+      .then(body => { if (!cancelled) setHistoryPoints(body?.points || []); })
+      .catch(() => { if (!cancelled) setHistoryError(true); });
+    return () => { cancelled = true; };
+  }, [symbol, chartRange]);
 
   const status = quote ? STATUS_LABELS[quote.status] : null;
   const listsContainingSymbol = useMemo(
@@ -587,14 +629,27 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
               </div>
             </div>
 
-            {chartPoints ? (
-              <IntradayChart
-                points={chartPoints}
-                previousClose={chartMeta?.previousClose ?? quote.previousClose}
-              />
-            ) : (
-              <p className={styles.muted}>Loading chart…</p>
-            )}
+            <div className={styles.chartRanges} role="group" aria-label="Chart time range">
+              {CHART_RANGES.map(([range, label]) => (
+                <button type="button" key={range} aria-pressed={chartRange === range}
+                  className={chartRange === range ? styles.rangeActive : styles.rangeButton}
+                  onClick={() => {
+                    setHistoryPoints(null);
+                    setHistoryError(false);
+                    setChartRange(range);
+                  }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            {chartRange === 'today' ? (
+              chartPoints ? (
+                <IntradayChart points={chartPoints} previousClose={chartMeta?.previousClose ?? quote.previousClose} />
+              ) : <p className={styles.muted}>Loading chart…</p>
+            ) : historyError ? <p className={styles.muted}>Could not load this chart.</p>
+              : historyPoints === null ? <p className={styles.muted}>Loading chart…</p>
+              : <HistoricalChart points={historyPoints} />}
+
 
             <div className={styles.newsSection}>
               <span className={styles.statLabel}>Latest News (last 36h)</span>

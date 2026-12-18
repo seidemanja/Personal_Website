@@ -1,5 +1,6 @@
 import { requireSession } from './_stocksAuth.js';
 import { fetchSessionChart } from './_yahooChart.js';
+import { fetchHistoricalChart, isHistoricalRange } from './_historicalChart.js';
 
 const MAX_SYMBOLS = 25;
 
@@ -47,8 +48,15 @@ export default async function handler(request, response) {
     return response.status(400).json({ error: 'symbol or symbols is required' });
   }
 
+  const range = typeof request.query.range === 'string' ? request.query.range : 'today';
+  if (range !== 'today' && !isHistoricalRange(range)) {
+    return response.status(400).json({ error: 'Invalid chart range' });
+  }
+
   try {
-    const chart = await fetchSessionChart(symbol);
+    const chart = range === 'today'
+      ? await fetchSessionChart(symbol)
+      : await fetchHistoricalChart(symbol, range);
     return response.status(200).json(chart);
   } catch (error) {
     if (error?.notFound) {

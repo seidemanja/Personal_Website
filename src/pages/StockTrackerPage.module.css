@@ -646,3 +646,24 @@ tbody .stickyCol {
   color: #6b7280;
   font-size: 0.72rem;
 }
+
+.chartRanges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 16px;
+}
+.rangeButton, .rangeActive {
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 0.8rem;
+  background: #fff;
+  color: #4b5563;
+  cursor: pointer;
+}
+.rangeActive {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #fff;
+}
