@@ -1397,6 +1397,7 @@ export default function StockTrackerPage() {
   const [lists, setLists] = useState(() => readLists());
   const [activeListId, setActiveListId] = useState(null);
   const [globalNews, setGlobalNews] = useState(null);
+  const [truthPosts, setTruthPosts] = useState([]);
   const [watchlistNews, setWatchlistNews] = useState(null);
   const [newsDigest, setNewsDigest] = useState(null);
   const [economicEvents, setEconomicEvents] = useState(null);
@@ -1448,6 +1449,25 @@ export default function StockTrackerPage() {
       .then((body) => { if (!cancelled) setEconomicEvents(body?.events || []); })
       .catch(() => { if (!cancelled) setCalendarError(true); });
     return () => { cancelled = true; };
+  }, [authState]);
+
+  useEffect(() => {
+    if (authState !== 'in') return undefined;
+    let cancelled = false;
+    const refresh = () => {
+      callStocksApi('/api/stocks-news?truth=1')
+        .then(body => { if (!cancelled) setTruthPosts(body?.posts || []); })
+        .catch(() => { if (!cancelled) setTruthPosts([]); });
+    };
+    refresh();
+    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+    const timer = window.setInterval(refreshWhenVisible, 60 * 1000);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
   }, [authState]);
 
   useEffect(() => {
@@ -1674,6 +1694,26 @@ export default function StockTrackerPage() {
         </div>
       ) : null}
 
+      {tab === 'lookup' && truthPosts.length > 0 ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Social Media</h2>
+          <p className={styles.muted}>Highest priority · Trump’s market mentions from the last 72 hours, via Trump’s Truth.</p>
+          <ul className={styles.newsList}>
+            {truthPosts.map(post => (
+              <li key={post.id}>
+                <a className={styles.newsLink} href={post.url} target="_blank" rel="noopener noreferrer">
+                  {post.summary}
+                </a>
+                <span className={styles.newsMeta}>
+                  {post.type === 'repost' ? 'Repost · ' : post.type === 'quote' ? 'Quote post · ' : ''}
+                  {formatRelativeTime(post.publishedAt)} · Truth Social
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       {tab === 'lookup' ? (
         <div className={styles.section}>
           <h2 className={styles.newsSectionHeading}>Today's Key Takeaways</h2>
@@ -1681,17 +1721,19 @@ export default function StockTrackerPage() {
             The handful of stories actually worth knowing about - big market-wide
             drivers, or big moves in your watchlist tickers.
           </p>
-          {newsDigest === null ? (
-            <p className={styles.muted}>Summarizing today's news…</p>
-          ) : newsDigest.length === 0 ? (
-            <p className={styles.muted}>Nothing stands out right now.</p>
-          ) : (
+          {truthPosts.length > 0 || newsDigest?.length ? (
             <ul className={styles.digestList}>
-              {newsDigest.map((bullet, index) => (
-                <li key={index}>{bullet}</li>
+              {truthPosts.map(post => (
+                <li key={'truth-' + post.id}>
+                  <strong>Trump · Truth Social</strong>{' '}
+                  <a href={post.url} target="_blank" rel="noopener noreferrer">{post.summary}</a>
+                </li>
               ))}
+              {(newsDigest || []).map((bullet, index) => <li key={index}>{bullet}</li>)}
             </ul>
-          )}
+          ) : newsDigest === null ? (
+            <p className={styles.muted}>Summarizing today's news…</p>
+          ) : <p className={styles.muted}>Nothing stands out right now.</p>}
         </div>
       ) : null}
 

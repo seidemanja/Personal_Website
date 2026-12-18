@@ -1,4 +1,5 @@
 import { requireSession } from './_stocksAuth.js';
+import { marketTruthPosts } from './_truthMarket.js';
 import { searchNews, mergeArticles } from './_yahooNews.js';
 import { economicCalendar } from './_economicCalendar.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
@@ -187,6 +188,14 @@ export default async function handler(request, response) {
 
   if (!requireSession(request, response)) {
     return undefined;
+  }
+
+  if (request.query.truth) {
+    try {
+      return response.status(200).json({ posts: await marketTruthPosts() });
+    } catch {
+      return response.status(502).json({ error: 'Truth Social archive unavailable' });
+    }
   }
 
   if (request.query.changes) {
