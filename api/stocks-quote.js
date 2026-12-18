@@ -25,7 +25,7 @@ function statusFromMarketState(marketState) {
 async function fetchQuote(symbol) {
   const result = await yahooFinance.quoteSummary(
     symbol,
-    { modules: ['price', 'summaryDetail'] },
+    { modules: ['price', 'summaryDetail', 'calendarEvents'] },
     { validateResult: false },
   );
 
@@ -49,8 +49,21 @@ async function fetchQuote(symbol) {
   const toPercent = (fraction) =>
     typeof fraction === 'number' ? fraction * 100 : null;
 
+  const earnings = result?.calendarEvents?.earnings;
+  const earningsDates = (earnings?.earningsDate || [])
+    .map(value => {
+      const date = new Date(value);
+      if (!Number.isFinite(date.getTime())) return null;
+      return date.getUTCHours() === 0 ? date.toISOString().slice(0, 10)
+        : new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+    })
+    .filter(Boolean)
+    .sort();
+
   return {
     symbol: symbol.toUpperCase(),
+    earningsDates: [...new Set(earningsDates)],
+    earningsEstimated: earnings?.isEarningsDateEstimate !== false,
     name: price.longName || price.shortName || symbol.toUpperCase(),
     exchange: price.exchangeName || null,
     currency: price.currency || null,

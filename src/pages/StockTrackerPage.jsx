@@ -58,6 +58,7 @@ const SORTABLE_COLUMNS = [
   { key: 'prevClose', label: 'Prev Close', get: (symbol, quote) => quote?.previousClose },
   { key: 'pe', label: 'P/E', get: (symbol, quote) => quote?.trailingPE },
   { key: 'divYield', label: 'Div Yld', get: (symbol, quote) => quote?.dividendYieldPercent },
+  { key: 'earnings', label: 'Earnings', get: (symbol, quote) => quote?.earningsDates?.[0] },
 ];
 
 function isMissing(value) {
@@ -165,6 +166,42 @@ function writeLists(lists) {
   } catch {
     // Storage unavailable (private browsing, quota, etc.) - lists just won't persist.
   }
+}
+
+const VISIT_STORAGE_PREFIX = 'stocksApp.tickerVisit.v1.';
+
+function formatEarningsDates(quote) {
+  const dates = quote?.earningsDates || [];
+  if (!dates.length) return '—';
+  const format = day => new Date(day + 'T12:00:00Z').toLocaleDateString('en-US', {
+    month: 'short', day: 'numeric', year: '2-digit', timeZone: 'UTC',
+  });
+  return (dates.length > 1 ? format(dates[0]) + ' – ' + format(dates.at(-1)) : format(dates[0])) +
+    (quote.earningsEstimated ? ' (est.)' : '');
+}
+
+function compareTickerVisit(symbol, quote, articles) {
+  const key = VISIT_STORAGE_PREFIX + symbol;
+  let previous;
+  try { previous = JSON.parse(window.localStorage.getItem(key) || 'null'); } catch {}
+  const now = Date.now();
+  const ids = articles.map(a => a.uuid || a.link).filter(Boolean);
+  const snapshot = { visitedAt: now, price: quote.livePrice, ids, earnings: quote.earningsDates || [] };
+  try { window.localStorage.setItem(key, JSON.stringify(snapshot)); } catch {}
+  if (!previous?.visitedAt) return { firstVisit: true };
+  const priceChange = Number.isFinite(previous.price) && previous.price > 0 && Number.isFinite(quote.livePrice)
+    ? ((quote.livePrice - previous.price) / previous.price) * 100 : null;
+  const oldIds = new Set(previous.ids || []);
+  const newArticles = articles.filter(a => {
+    const published = new Date(a.publishedAt).getTime();
+    return !oldIds.has(a.uuid || a.link) && Number.isFinite(published) && published > previous.visitedAt;
+  }).slice(0, 3);
+  const oldEarnings = JSON.stringify(previous.earnings || []);
+  const newEarnings = JSON.stringify(snapshot.earnings);
+  return {
+    visitedAt: previous.visitedAt, priceChange, newArticles,
+    earningsChanged: oldEarnings !== newEarnings && snapshot.earnings.length > 0,
+  };
 }
 
 function formatPrice(value, currency) {
@@ -284,10 +321,7 @@ function splitIntoSessionSegments(points) {
   let current = { session: points[0].session, points: [points[0]] };
   for (let i = 1; i < points.length; i += 1) {
     const point = points[i];
-    if (point.day && points[i - 1].day && point.day !== points[i - 1].day) {
-      segments.push(current);
-      current = { session: point.session, points: [point] };
-    } else if (point.session !== current.session) {
+    if (point.session !== current.session || (point.day && points[i - 1].day && point.day !== points[i - 1].day)) {
       segments.push(current);
       current = { session: point.session, points: [points[i - 1], point] };
     } else {
@@ -472,6 +506,10 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
   const [historyPoints, setHistoryPoints] = useState(null);
   const [historyError, setHistoryError] = useState(false);
   const [newsArticles, setNewsArticles] = useState(null);
+  const [visitSummary, setVisitSummary] = useState(null);
+  const [changeBullets, setChangeBullets] = useState(null);
+  const [newsFailed, setNewsFailed] = useState(false);
+  const comparedVisit = useRef(false);
   const [newListName, setNewListName] = useState('');
 
   useEffect(() => {
@@ -515,7 +553,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
         if (!cancelled) setNewsArticles(body?.articles || []);
       })
       .catch(() => {
-        if (!cancelled) setNewsArticles([]);
+        if (!cancelled) { setNewsFailed(true); setNewsArticles([]); }
       });
 
     return () => {
@@ -533,6 +571,21 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
       .catch(() => { if (!cancelled) setHistoryError(true); });
     return () => { cancelled = true; };
   }, [symbol, chartRange]);
+
+  useEffect(() => {
+    if (!quote || newsArticles === null || newsFailed || comparedVisit.current) return;
+    comparedVisit.current = true;
+    setVisitSummary(compareTickerVisit(symbol, quote, newsArticles));
+  }, [symbol, quote, newsArticles, newsFailed]);
+
+  useEffect(() => {
+    if (!visitSummary?.newArticles?.length) return undefined;
+    let cancelled = false;
+    callStocksApi('/api/stocks-news?changes=1&symbol=' + encodeURIComponent(symbol) + '&since=' + visitSummary.visitedAt)
+      .then(body => { if (!cancelled) setChangeBullets(body?.bullets || []); })
+      .catch(() => { if (!cancelled) setChangeBullets([]); });
+    return () => { cancelled = true; };
+  }, [symbol, visitSummary]);
 
   const status = quote ? STATUS_LABELS[quote.status] : null;
   const listsContainingSymbol = useMemo(
@@ -650,6 +703,28 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
               : historyPoints === null ? <p className={styles.muted}>Loading chart…</p>
               : <HistoricalChart points={historyPoints} />}
 
+
+            <div className={styles.newsSection}>
+              <span className={styles.statLabel}>What changed?</span>
+              {newsFailed ? <p className={styles.muted}>Visit comparison unavailable while news is offline.</p>
+                : !visitSummary ? <p className={styles.muted}>Checking changes…</p>
+                : visitSummary.firstVisit ? <p className={styles.muted}>First visit saved. Changes will appear next time.</p>
+                : <>
+                  <p className={styles.muted}>Since {new Date(visitSummary.visitedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</p>
+                  {visitSummary.priceChange !== null && Math.abs(visitSummary.priceChange) >= 0.5 ? (
+                    <p className={percentClassName(visitSummary.priceChange)}>Price {formatPercent(visitSummary.priceChange)} since your last visit.</p>
+                  ) : null}
+                  {visitSummary.earningsChanged ? <p>Reported earnings date updated to {formatEarningsDates(quote)}.</p> : null}
+                  {changeBullets?.length ? (
+                    <ul className={styles.digestList}>{changeBullets.map((bullet, i) => <li key={i}>{bullet}</li>)}</ul>
+                  ) : null}
+                  {visitSummary.newArticles.length ? <NewsFeed articles={visitSummary.newArticles} /> : null}
+                  {!(visitSummary.priceChange !== null && Math.abs(visitSummary.priceChange) >= 0.5) &&
+                    !visitSummary.earningsChanged && !visitSummary.newArticles.length
+                    ? <p className={styles.muted}>No notable changes found.</p> : null}
+                  <p className={styles.muted}>Headlines cover the latest 36 hours.</p>
+                </>}
+            </div>
 
             <div className={styles.newsSection}>
               <span className={styles.statLabel}>Latest News (last 36h)</span>
@@ -1268,6 +1343,8 @@ function ListDetail({
                             : '—'}
                         </td>
                       );
+                    case 'earnings':
+                      return <td key={key}>{quote ? formatEarningsDates(quote) : '…'}</td>;
                     case 'divYield':
                       return (
                         <td key={key}>
@@ -1701,7 +1778,7 @@ export default function StockTrackerPage() {
       ) : null}
 
       {focusedSymbol ? (
-        <DetailPanel symbol={focusedSymbol} {...wrappedDetailProps} />
+        <DetailPanel key={focusedSymbol} symbol={focusedSymbol} {...wrappedDetailProps} />
       ) : null}
     </div>
   );
