@@ -582,6 +582,11 @@ function ValuationDetail({ info }) {
       <span className={styles.statLabel}>
         {isOpportunity ? 'Buffett & Munger view: opportunity' : 'Buffett & Munger view: overvalued'}
       </span>
+      {info.sector ? (
+        <p className={styles.muted}>
+          <span className={styles.sectorBadge}>{info.sector}{info.industry ? ` · ${info.industry}` : ''}</span>
+        </p>
+      ) : null}
       {isOpportunity && info.business ? (
         <>
           <h4 className={styles.valuationDetailHeading}>What the company does</h4>
@@ -2170,6 +2175,11 @@ export default function StockTrackerPage() {
                   <div className={styles.valuationCardHeader}>
                     <strong>{item.symbol}</strong>
                     <span className={styles.muted}>{item.name}</span>
+                    {item.sector ? (
+                      <span className={styles.sectorBadge}>
+                        {item.sector}{item.industry ? ` · ${item.industry}` : ''}
+                      </span>
+                    ) : null}
                     {watchedSymbols.has(item.symbol) ? (
                       <span className={styles.watchedBadge}>On your lists</span>
                     ) : null}
@@ -2221,6 +2231,11 @@ export default function StockTrackerPage() {
                   <div className={styles.valuationCardHeader}>
                     <strong>{item.symbol}</strong>
                     <span className={styles.muted}>{item.name}</span>
+                    {item.sector ? (
+                      <span className={styles.sectorBadge}>
+                        {item.sector}{item.industry ? ` · ${item.industry}` : ''}
+                      </span>
+                    ) : null}
                     {watchedSymbols.has(item.symbol) ? (
                       <span className={styles.watchedBadge}>On your lists</span>
                     ) : null}

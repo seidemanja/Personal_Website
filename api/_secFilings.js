@@ -207,8 +207,10 @@ export async function getFinancialHistory(symbol) {
     const rev = revenue[end];
     const opInc = operatingIncome[end];
     const cash = ocf[end];
+    const sh = shares[end];
     return {
       year: end.slice(0, 4),
+      bookValuePerShare: eq > 0 && sh > 0 ? eq / sh : null,
       netIncome: ni,
       roe: eq > 0 ? ni / eq : null,
       operatingMargin: rev > 0 && opInc != null ? opInc / rev : null,
@@ -217,6 +219,13 @@ export async function getFinancialHistory(symbol) {
       shares: shares[end] ?? null,
     };
   });
+
+  const bvps = years.filter((y) => y.bookValuePerShare != null);
+  const bookValueSpan = bvps.length >= 5 ? Number(bvps[bvps.length - 1].year) - Number(bvps[0].year) : 0;
+  const bookValuePerShareCagr =
+    bookValueSpan >= 4
+      ? Math.pow(bvps[bvps.length - 1].bookValuePerShare / bvps[0].bookValuePerShare, 1 / bookValueSpan) - 1
+      : null;
 
   const profitableYears = years.filter((y) => y.netIncome > 0).length;
   const roes = years.map((y) => y.roe).filter((v) => v != null);
@@ -246,6 +255,7 @@ export async function getFinancialHistory(symbol) {
     ownerEarningsYears: ownerEarnings.length,
     revenueFirst: years[0].revenue,
     revenueLast: years[years.length - 1].revenue,
+    bookValuePerShareCagr: bookValuePerShareCagr != null && Math.abs(bookValuePerShareCagr) < 0.6 ? bookValuePerShareCagr : null,
     shareChangeFiveYear: sensibleShareChange(fiveBackShares, lastShares),
     shareChangeFull: sensibleShareChange(firstShares, lastShares),
     series: years.map((y) => ({

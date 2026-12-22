@@ -26,7 +26,7 @@ const OPPORTUNITY_BATCH_SIZE = 2;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 5;
+const PROMPT_VERSION = 6;
 // Parallel AI calls are capped (a burst of large requests risks rate limits),
 // and a deadline stops new calls before the function's time budget runs out.
 const JUDGE_CONCURRENCY = 4;
@@ -40,6 +40,152 @@ const VERDICT_MAX_AGE_MS = 7 * 24 * 3600000;
 // checks for them rather than applying a non-financial yardstick.
 function isFinancial(sector) {
   return sector === 'Financials';
+}
+
+
+// How Buffett and Munger actually judged different kinds of businesses. Only
+// lenses they clearly described or practiced are included - each tells the
+// judge what to look for beyond the general checklist, and which phrases to
+// search for in the company's 10-K.
+const SECTOR_PROFILES = [
+  {
+    label: 'Insurance',
+    matches: (sector, industry) => /insurance|reinsurance/.test(industry),
+    guidance:
+      "Insurers were judged on underwriting discipline, not just reported profit. A combined ratio consistently under 100% means the insurer is paid to hold other people's money (the 'float'); look for how cheap and how fast-growing that float is, whether past claim reserves later proved adequate (reserve development), exposure to catastrophe and other tail risks and how well it is reinsured, how conservative the investment portfolio is, and growth in book value per share over many years. Distrust a low P/E that comes from peak underwriting profits in a quiet catastrophe period, and be wary of soft markets where competitors underprice. For life, health, and annuity insurers also weigh whether reserves hold up when interest rates or policyholder behavior change, and any guarantees on annuity products.",
+    topics: [
+      { topic: 'Insurer: combined ratio', keywords: ['combined ratio'] },
+      { topic: 'Insurer: reserve development', keywords: ['reserve development', 'prior year development', 'prior accident year', 'reserve strengthening'] },
+      { topic: 'Insurer: catastrophe losses', keywords: ['catastrophe losses', 'catastrophe loss'] },
+      { topic: 'Insurer: book value growth', keywords: ['book value per share', 'per share book value'] },
+    ],
+  },
+  {
+    label: 'Banking',
+    matches: (sector, industry) => /\bbank|banks\b|savings|thrift/.test(industry),
+    guidance:
+      "Banks were judged on a low-cost, sticky deposit base, conservative lending that holds up through a full credit cycle (and no reaching for fast loan growth), a low efficiency ratio, strong capital, and avoidance of complex derivatives and trading risk. Growth in tangible book value per share matters more than headline earnings.",
+    topics: [
+      { topic: 'Bank: credit losses', keywords: ['net charge-offs', 'allowance for credit losses', 'nonperforming'] },
+      { topic: 'Bank: efficiency ratio', keywords: ['efficiency ratio'] },
+      { topic: 'Bank: deposits', keywords: ['cost of deposits', 'noninterest-bearing deposits', 'deposit costs'] },
+      { topic: 'Bank: tangible book value', keywords: ['tangible book value'] },
+    ],
+  },
+  {
+    label: 'Asset & wealth management',
+    matches: (sector, industry) => /asset management|capital markets|brokerage|investment banking|financial data|wealth/.test(industry),
+    guidance:
+      "Capital-light fee businesses: judge how durable fee rates are, whether client assets are flowing in or out (net flows), dependence on market levels (earnings swing with markets, so normalize), retention of advisors and key talent, and key-person risk.",
+    topics: [
+      { topic: 'Asset manager: net flows', keywords: ['net outflows', 'net inflows', 'net flows'] },
+      { topic: 'Asset manager: fee rates', keywords: ['fee rate', 'fee compression', 'management fees'] },
+    ],
+  },
+  {
+    label: 'Semiconductors & hardware',
+    matches: (sector, industry) => /semiconductor|hardware|electronic|computer|communication equipment/.test(industry),
+    guidance:
+      "They historically avoided businesses where fast technology change makes the next decade hard to predict. These businesses are also cyclical and capital-intensive, so peak-cycle earnings overstate earning power. Demand a durable edge beyond a current boom, and normalize earnings across the cycle.",
+    topics: [
+      { topic: 'Cyclicality and inventory', keywords: ['inventory write-down', 'excess inventory', 'cyclical'] },
+      { topic: 'Customer concentration', keywords: ['largest customers', 'significant customers'] },
+    ],
+  },
+  {
+    label: 'Software & technology',
+    matches: (sector) => sector === 'Information Technology',
+    guidance:
+      "Only worth owning inside the circle of competence. Buffett has argued repeatedly that stock-based compensation is a real expense paid by shareholders, so be skeptical of 'adjusted' earnings that add it back. Check switching costs and customer retention (are customers locked in?), and ask whether technology change could erode the moat within a decade.",
+    topics: [
+      { topic: 'Stock-based compensation', keywords: ['stock-based compensation', 'share-based compensation'] },
+      { topic: 'Customer retention', keywords: ['net revenue retention', 'retention rate', 'churn'] },
+    ],
+  },
+  {
+    label: 'Energy',
+    matches: (sector) => sector === 'Energy',
+    guidance:
+      "A commodity business with no pricing power: judge by lowest-cost position, reserve life and replacement, and balance-sheet strength through price troughs. Normalize earnings across the cycle and never capitalize peak-price earnings. They did not forecast commodity prices, so do not either.",
+    topics: [
+      { topic: 'Reserves and costs', keywords: ['proved reserves', 'reserve replacement', 'breakeven'] },
+    ],
+  },
+  {
+    label: 'Materials',
+    matches: (sector) => sector === 'Materials',
+    guidance:
+      "Mostly cyclical, commodity-like businesses: judge whether it is a genuine low-cost producer with an advantaged position, and normalize earnings across the cycle rather than capitalizing peak years.",
+    topics: [{ topic: 'Cyclicality', keywords: ['cyclical', 'commodity prices'] }],
+  },
+  {
+    label: 'Utilities',
+    matches: (sector) => sector === 'Utilities',
+    guidance:
+      "Regulated utilities earn bond-like, predictable returns set by regulators: judge allowed returns and constructive regulation, rate-base growth, heavy capital spending and the debt it requires, and liability exposure such as wildfires. Upside is limited and bounded by regulators.",
+    topics: [
+      { topic: 'Regulation and rates', keywords: ['rate case', 'allowed return', 'return on equity authorized'] },
+      { topic: 'Wildfire and liability exposure', keywords: ['wildfire'] },
+    ],
+  },
+  {
+    label: 'Real estate',
+    matches: (sector) => sector === 'Real Estate',
+    guidance:
+      "Focus on cash flow after the maintenance spending the properties really need (not FFO that ignores it), occupancy and lease quality, and leverage and refinancing risk.",
+    topics: [
+      { topic: 'Occupancy and leases', keywords: ['occupancy', 'lease expirations'] },
+      { topic: 'Debt maturities', keywords: ['debt maturities', 'refinanc'] },
+    ],
+  },
+  {
+    label: 'Consumer brands & retail',
+    matches: (sector) => sector === 'Consumer Staples' || sector === 'Consumer Discretionary',
+    guidance:
+      "Brand strength and pricing power are the core questions: can the company raise prices without losing customers, is demand durable across fashion or taste cycles (apparel, footwear, and restaurants can look great at the top of a trend), is customer loyalty real, and is inventory kept disciplined. Capital-light brand businesses with high returns were what they prized.",
+    topics: [
+      { topic: 'Pricing power and volume', keywords: ['price increases', 'pricing actions', 'unit volume', 'comparable sales'] },
+      { topic: 'Inventory', keywords: ['inventory levels', 'markdowns'] },
+    ],
+  },
+  {
+    label: 'Health care',
+    matches: (sector) => sector === 'Health Care',
+    guidance:
+      "Drug-development outcomes and patent cliffs make pharma and biotech earnings hard to predict, so they were cautious there. Check how concentrated revenue is in a few products, upcoming loss of exclusivity, and pricing and regulatory risk. Predictable cash generators (devices, distribution, recurring franchises) fit better.",
+    topics: [
+      { topic: 'Patent expirations', keywords: ['loss of exclusivity', 'patent expiration', 'patent cliff'] },
+      { topic: 'Pricing and regulation', keywords: ['drug pricing', 'reimbursement', 'Medicare'] },
+    ],
+  },
+  {
+    label: 'Industrials',
+    matches: (sector) => sector === 'Industrials',
+    guidance:
+      "Judge capital intensity, cyclicality, pricing power, and returns on the capital employed. Hard-to-replicate networks and infrastructure (railroads were a classic example) were favored; ordinary cyclical manufacturers and contractors were not.",
+    topics: [
+      { topic: 'Backlog and cyclicality', keywords: ['backlog', 'cyclical'] },
+    ],
+  },
+  {
+    label: 'Media & communications',
+    matches: (sector) => sector === 'Communication Services',
+    guidance:
+      "Judge how durable the audience or subscriber franchise is, dependence on advertising cycles, heavy content or network spending needs, and platform dependence.",
+    topics: [{ topic: 'Advertising and subscribers', keywords: ['advertising revenue', 'subscribers'] }],
+  },
+  {
+    label: 'Financial services',
+    matches: (sector) => sector === 'Financials',
+    guidance:
+      "Leverage is the raw material of financial firms, so judge earning power, risk controls, capital strength, and honesty of reported earnings rather than industrial-style margins.",
+    topics: [],
+  },
+];
+
+function sectorProfile(sector, industry) {
+  const industryText = (industry || '').toLowerCase();
+  return SECTOR_PROFILES.find((profile) => profile.matches(sector, industryText)) || null;
 }
 
 // A company with two share classes (Alphabet's GOOGL and GOOG) is one
@@ -216,7 +362,7 @@ function describeHistory(c, assessment) {
     .map((y) => `${y.year}: NI ${formatMoney(y.ni)}, ROE ${formatPct(y.roe)}, op margin ${formatPct(y.om)}, owner earnings ${formatMoney(y.oe)}`)
     .join(' | ');
   return [
-    `Ten-year SEC record (${h.firstYear}-${h.lastYear}): profitable ${h.profitableYears} of ${h.yearCount} years; median ROE ${formatPct(h.medianRoe)} (lowest ${formatPct(h.minRoe)}); operating margin ranged ${formatPct(h.minOperatingMargin)} to ${formatPct(h.maxOperatingMargin)}; diluted share count change over five years ${formatPct(h.shareChangeFiveYear)}.`,
+    `Ten-year SEC record (${h.firstYear}-${h.lastYear}): profitable ${h.profitableYears} of ${h.yearCount} years; book value per share (approximate) grew ${formatPct(h.bookValuePerShareCagr)} a year; median ROE ${formatPct(h.medianRoe)} (lowest ${formatPct(h.minRoe)}); operating margin ranged ${formatPct(h.minOperatingMargin)} to ${formatPct(h.maxOperatingMargin)}; diluted share count change over five years ${formatPct(h.shareChangeFiveYear)}.`,
     `Year by year - ${series}`,
     `Normalized earnings power (median of last five years) ${formatMoney(assessment.normalized)}, which is ${formatPct(assessment.normalized / c.marketCap)} of the ${formatMoney(c.marketCap)} market cap. Valued with zero growth at the current risk-free rate that is ${formatMoney(assessment.intrinsicFloor)} (market cap is ${assessment.marginOfSafety >= 0 ? `${formatPct(assessment.marginOfSafety)} below` : `${formatPct(-assessment.marginOfSafety)} above`} that floor). The floor gives no credit for growth, so a business that really can compound will deserve more - you must judge how much, and how much cushion you would demand given how certain you are.`,
   ].join('\n  ');
@@ -270,6 +416,8 @@ function describeCandidate(c, context) {
     `Revenue growth ${formatPct(c.revenueGrowth)}, earnings growth ${formatPct(c.earningsGrowth)}, FCF yield ${formatPct(c.fcfYield)}`,
   );
   if (assessments) lines.push(describeHistory(c, assessments[c.symbol]));
+  const lens = sectorProfile(c.sector, profile?.industry);
+  if (lens) lines.push(`How Buffett and Munger judged this kind of business (${lens.label}): ${lens.guidance}`);
   const report = reports?.[c.symbol];
   if (report) {
     if (report.business) lines.push(`Annual report (10-K filed ${report.filedDate}) - Item 1, Business: ${report.business}`);
@@ -354,6 +502,8 @@ const OPPORTUNITY_INSTRUCTIONS = `You are acting as a disciplined, skeptical War
 5. A real margin of safety: a price meaningfully below what the business is actually worth. You must estimate that worth yourself, as they did: normalized owner earnings (the figures provided), judged for how durable and how growable they are given the quality of the business, valued against what the risk-free rate offers. They had no fixed percentage - they wanted a significant cushion that grew as their uncertainty grew, and they were willing to pay a fair price for a truly exceptional, predictable business but demanded a deep discount for anything less certain. The zero-growth floor provided is the most conservative reference point, not a pass/fail line. Wall Street's price target is not evidence of value. They do not forecast interest rates, the economy, or the market, so never reason from a prediction of those - and a cheap price alone, without a great business behind it, was never enough ("a wonderful company at a fair price beats a fair company at a wonderful price").
 
 Hold this to their real bar. They passed on the overwhelming majority of businesses they looked at and went years at a time holding cash because nothing met the bar. Keeping none of these candidates, or only one or two, is completely fine and expected; never keep something just to have something to show. Set keep to false for anything merely good, merely cheap-looking, outside the circle of competence, or with real doubt attached to the moat, the earnings quality, or the price.
+
+Each candidate also carries a note on how Buffett and Munger judged that particular kind of business (an insurer is judged differently from a software company or a utility). Apply it: it names the specific measures that matter for that industry and the traps they watched for.
 
 They read the actual annual report, not summaries. Use the excerpts of the company's latest 10-K provided (business, risk factors, management's discussion) to check what the business really is and how management describes its own results, strategy, and capital allocation, and to find risks the headline numbers hide. The 10-K excerpts are only the opening of each section. A targeted search of the whole filing is also provided: it looks for the specific issues the recent news raises plus a standard list of red flags (litigation, restatements, going-concern doubt, customer concentration, impairments, related-party dealings). Cross-check the news against what the company itself discloses - a serious issue in the headlines that the filing is silent on, or one the filing discloses that the headlines treat lightly, both matter. Where an excerpt or search is missing, say your view rests on less information.
 
@@ -630,7 +780,7 @@ async function extractNewsTopics(candidates, newsMap, earningsMap) {
 
 // For candidates about to be re-judged: find what the news raises, then search
 // the whole 10-K for it and for the standard red flags.
-async function buildTargetedSearch(candidates, newsMap, earningsMap) {
+async function buildTargetedSearch(candidates, newsMap, earningsMap, profiles) {
   const targeted = {};
   let topicsBySymbol = {};
   try {
@@ -650,7 +800,8 @@ async function buildTargetedSearch(candidates, newsMap, earningsMap) {
     const text = texts.get(c.symbol);
     if (!text) return;
     const newsTopics = (topicsBySymbol[c.symbol] || []).map((t) => ({ topic: `In the news: ${t.topic}`, keywords: t.keywords }));
-    targeted[c.symbol] = searchAnnualReport(text, [...newsTopics, ...STANDARD_RED_FLAGS]);
+    const lens = sectorProfile(c.sector, profiles?.[c.symbol]?.industry);
+    targeted[c.symbol] = searchAnnualReport(text, [...newsTopics, ...(lens?.topics || []), ...STANDARD_RED_FLAGS]);
   });
   return targeted;
 }
@@ -713,7 +864,7 @@ export async function rebuildValuations() {
     const verdictCache = (await kvGet(VERDICTS_KEY).catch(() => null)) || {};
     const context = { newsMap, earningsMap, assessments, profiles, reports, targeted: {} };
     context.enrich = async (toJudge) => {
-      Object.assign(context.targeted, await buildTargetedSearch(toJudge, newsMap, earningsMap));
+      Object.assign(context.targeted, await buildTargetedSearch(toJudge, newsMap, earningsMap, profiles));
     };
 
     const [opportunityResult, overvaluedResult] = await Promise.all([
