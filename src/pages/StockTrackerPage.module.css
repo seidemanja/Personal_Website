@@ -494,11 +494,26 @@
 }
 
 .tableWrap {
-  max-height: 65vh;
+  max-height: 85vh;
   overflow: auto;
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   background: #fff;
+}
+
+@media (max-width: 640px) {
+  .tableWrap {
+    /* No inner scrollbar on mobile - let the table grow to fit every row
+       and have the page itself scroll instead. */
+    max-height: none;
+    overflow: visible;
+  }
+
+  /* Without its own scroll container, a sticky header would pin itself to
+     the top of the whole page instead of just the table - turn it off. */
+  .table th {
+    position: static;
+  }
 }
 
 .table {
