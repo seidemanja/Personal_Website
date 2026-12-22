@@ -473,6 +473,17 @@
   margin-bottom: 4px;
 }
 
+.watchedBadge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  color: #4338ca;
+  background: #eef2ff;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
 .valuationCardStats {
   display: flex;
   gap: 12px;

@@ -1621,6 +1621,30 @@ export default function StockTrackerPage() {
     };
   }, [authState]);
 
+  const watchedSymbols = useMemo(() => new Set(allTickers), [allTickers]);
+
+  // Stocks already on one of the user's lists float to the top of each
+  // section, so they're easy to spot - stable sort keeps everything else in
+  // its original (strength-ranked) order.
+  const sortByWatched = useCallback(
+    (items) =>
+      [...(items || [])].sort((a, b) => {
+        const aWatched = watchedSymbols.has(a.symbol) ? 1 : 0;
+        const bWatched = watchedSymbols.has(b.symbol) ? 1 : 0;
+        return bWatched - aWatched;
+      }),
+    [watchedSymbols],
+  );
+
+  const sortedOpportunities = useMemo(
+    () => sortByWatched(valuations?.opportunities),
+    [valuations, sortByWatched],
+  );
+  const sortedOvervalued = useMemo(
+    () => sortByWatched(valuations?.overvalued),
+    [valuations, sortByWatched],
+  );
+
   const handleLookup = (event) => {
     event.preventDefault();
     const query = searchInput.trim();
@@ -2000,7 +2024,7 @@ export default function StockTrackerPage() {
             </p>
           ) : valuations.opportunities?.length ? (
             <div className={styles.valuationList}>
-              {valuations.opportunities.map((item) => (
+              {sortedOpportunities.map((item) => (
                 <button
                   type="button"
                   key={item.symbol}
@@ -2010,6 +2034,9 @@ export default function StockTrackerPage() {
                   <div className={styles.valuationCardHeader}>
                     <strong>{item.symbol}</strong>
                     <span className={styles.muted}>{item.name}</span>
+                    {watchedSymbols.has(item.symbol) ? (
+                      <span className={styles.watchedBadge}>On your lists</span>
+                    ) : null}
                     {item.price != null ? <span>${item.price.toFixed(2)}</span> : null}
                   </div>
                   <div className={styles.valuationCardStats}>
@@ -2040,7 +2067,7 @@ export default function StockTrackerPage() {
             <p className={styles.muted}>Loading…</p>
           ) : valuations.overvalued?.length ? (
             <div className={styles.valuationList}>
-              {valuations.overvalued.map((item) => (
+              {sortedOvervalued.map((item) => (
                 <button
                   type="button"
                   key={item.symbol}
@@ -2050,6 +2077,9 @@ export default function StockTrackerPage() {
                   <div className={styles.valuationCardHeader}>
                     <strong>{item.symbol}</strong>
                     <span className={styles.muted}>{item.name}</span>
+                    {watchedSymbols.has(item.symbol) ? (
+                      <span className={styles.watchedBadge}>On your lists</span>
+                    ) : null}
                     {item.price != null ? <span>${item.price.toFixed(2)}</span> : null}
                   </div>
                   <div className={styles.valuationCardStats}>
