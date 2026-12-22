@@ -1402,6 +1402,8 @@ export default function StockTrackerPage() {
   const [truthPosts, setTruthPosts] = useState([]);
   const [watchlistNews, setWatchlistNews] = useState(null);
   const [newsDigest, setNewsDigest] = useState(null);
+  const [aiNewsDigest, setAiNewsDigest] = useState(null);
+  const [aiNewsArticles, setAiNewsArticles] = useState(null);
   const [economicEvents, setEconomicEvents] = useState(null);
   const [calendarError, setCalendarError] = useState(false);
 
@@ -1574,6 +1576,27 @@ export default function StockTrackerPage() {
     };
   }, [authState, allTickersKey]);
 
+  useEffect(() => {
+    if (authState !== 'in') return undefined;
+    let cancelled = false;
+    setAiNewsDigest(null);
+    setAiNewsArticles(null);
+    callStocksApi('/api/stocks-news?ai=1')
+      .then((body) => {
+        if (cancelled) return;
+        setAiNewsDigest(body?.bullets || []);
+        setAiNewsArticles(body?.articles || []);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAiNewsDigest([]);
+        setAiNewsArticles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState]);
+
   const handleLookup = (event) => {
     event.preventDefault();
     const query = searchInput.trim();
@@ -1702,6 +1725,13 @@ export default function StockTrackerPage() {
           }}
         >
           My Lists
+        </button>
+        <button
+          type="button"
+          className={tab === 'ai-news' ? styles.tabActive : styles.tab}
+          onClick={() => setTab('ai-news')}
+        >
+          AI News
         </button>
       </nav>
 
@@ -1871,6 +1901,37 @@ export default function StockTrackerPage() {
             }
           }}
         />
+      ) : null}
+
+      {tab === 'ai-news' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Today's Biggest AI News</h2>
+          <p className={styles.muted}>
+            The handful of AI developments that actually matter - major model
+            releases, big funding or acquisition news, and significant
+            regulatory moves, from the last 48 hours.
+          </p>
+          {aiNewsDigest?.length ? (
+            <ul className={styles.digestList}>
+              {aiNewsDigest.map((bullet, index) => <li key={index}>{bullet}</li>)}
+            </ul>
+          ) : aiNewsDigest === null ? (
+            <p className={styles.muted}>Summarizing today's AI news…</p>
+          ) : (
+            <p className={styles.muted}>Nothing stands out right now.</p>
+          )}
+        </div>
+      ) : null}
+
+      {tab === 'ai-news' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>All AI Headlines</h2>
+          <p className={styles.muted}>
+            From The Verge, Ars Technica, Wired, and MIT Technology Review -
+            last 48 hours.
+          </p>
+          <NewsFeed articles={aiNewsArticles} emptyText="No AI headlines in the last 48 hours." />
+        </div>
       ) : null}
 
       {focusedSymbol ? (

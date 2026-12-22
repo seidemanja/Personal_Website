@@ -2,7 +2,11 @@ import { requireSession } from './_stocksAuth.js';
 import { marketTruthPosts } from './_truthMarket.js';
 import { searchNews, mergeArticles } from './_yahooNews.js';
 import { economicCalendar } from './_economicCalendar.js';
+import { fetchAiNewsArticles } from './_aiNewsFeeds.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
+
+const AI_NEWS_WINDOW_HOURS = 48;
+const MAX_AI_ARTICLES = 20;
 
 // The three major US indices - stories about broad market drivers (Fed moves,
 // jobs reports, inflation data, big index-wide rallies/selloffs) are reliably
@@ -180,6 +184,49 @@ Respond with ONLY a JSON array of strings, no other text.`;
   return parseBullets(extractOutputText(data));
 }
 
+async function buildAiDigest(articles) {
+  if (!articles.length) return [];
+  if (!process.env.OPENAI_API_KEY) throw new Error('OpenAI API key is not configured');
+
+  const articleLines = articles
+    .map((article, index) => {
+      const hrs = hoursAgo(article.publishedAt);
+      const age = hrs < 1 ? `${Math.round(hrs * 60)}m ago` : `${Math.round(hrs)}h ago`;
+      return `${index + 1}. "${article.title}" - ${article.publisher}, ${age}`;
+    })
+    .join('\n');
+
+  const instructions = `You are a terse AI-industry news editor. You are given recent headlines from AI/tech news outlets (last ${AI_NEWS_WINDOW_HOURS} hours), some of which may not be about AI at all.
+
+Pick ONLY the handful of items that are genuinely the biggest AI developments: major model releases or upgrades, major funding or acquisition news, significant regulatory or safety developments, or news that would matter to someone following the AI industry closely. Skip routine product reviews, minor updates, opinion pieces, speculative items, and anything not actually about AI.
+
+For each item you pick, write one brief bullet: what happened and why it matters. Keep each bullet to one short sentence. Return 3 to 6 bullets - fewer is fine if little is truly significant, and return an empty array if nothing qualifies.
+
+Respond with ONLY a JSON array of strings, no other text.`;
+
+  const openAiResponse = await fetch(OPENAI_RESPONSES_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: resolveModel('fast').model,
+      instructions,
+      input: articleLines,
+      stream: false,
+      max_output_tokens: 500,
+    }),
+  });
+
+  if (!openAiResponse.ok) {
+    const errorText = await openAiResponse.text().catch(() => '');
+    throw new Error(`OpenAI returned ${openAiResponse.status}: ${errorText.slice(0, 300)}`);
+  }
+
+  return parseBullets(extractOutputText(await openAiResponse.json()));
+}
+
 export default async function handler(request, response) {
   if (request.method !== 'GET') {
     response.setHeader('Allow', 'GET');
@@ -188,6 +235,25 @@ export default async function handler(request, response) {
 
   if (!requireSession(request, response)) {
     return undefined;
+  }
+
+  if (request.query.ai) {
+    let articles;
+    try {
+      articles = await fetchAiNewsArticles(AI_NEWS_WINDOW_HOURS, MAX_AI_ARTICLES);
+    } catch (error) {
+      return response.status(502).json({
+        error: 'Could not fetch AI news',
+        message: error instanceof Error ? error.message : undefined,
+      });
+    }
+    let bullets = [];
+    try {
+      bullets = await buildAiDigest(articles);
+    } catch {
+      // A digest failure shouldn't hide the raw article list.
+    }
+    return response.status(200).json({ bullets, articles });
   }
 
   if (request.query.truth) {
