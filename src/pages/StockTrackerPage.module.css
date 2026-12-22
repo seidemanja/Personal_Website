@@ -10,7 +10,7 @@
   .page {
     /* Desktop gets much more horizontal room, so the list table can show
        its columns side by side instead of feeling cramped. */
-    max-width: 1100px;
+    max-width: 820px;
   }
 }
 
