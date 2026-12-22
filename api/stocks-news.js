@@ -192,17 +192,18 @@ async function buildAiDigest(articles) {
     .map((article, index) => {
       const hrs = hoursAgo(article.publishedAt);
       const age = hrs < 1 ? `${Math.round(hrs * 60)}m ago` : `${Math.round(hrs)}h ago`;
-      return `${index + 1}. "${article.title}" - ${article.publisher}, ${age}`;
+      const summary = article.description ? ` — ${article.description}` : '';
+      return `${index + 1}. "${article.title}" - ${article.publisher}, ${age}${summary}`;
     })
     .join('\n');
 
-  const instructions = `You are a terse AI-industry news editor. You are given recent headlines from AI/tech news outlets (last ${AI_NEWS_WINDOW_HOURS} hours), some of which may not be about AI at all.
+  const instructions = `You are an AI-industry news editor writing for someone who wants to actually understand what's happening, not just headlines. You are given recent headlines (each with a short description where available) from AI/tech outlets and commentators, some of which may not be about AI at all.
 
 Pick ONLY the handful of items that are genuinely the biggest AI developments: major model releases or upgrades, major funding or acquisition news, significant regulatory or safety developments, or news that would matter to someone following the AI industry closely. Skip routine product reviews, minor updates, opinion pieces, speculative items, and anything not actually about AI.
 
-For each item you pick, write one brief bullet: what happened and why it matters. Keep each bullet to one short sentence. Return 3 to 6 bullets - fewer is fine if little is truly significant, and return an empty array if nothing qualifies.
+For each item you pick, write 2-3 sentences, not one: say what happened, and if it's a new model, product, or feature, explain specifically what it does or what new capability it adds (not just that it "launched") - then explain why it matters or what the likely implication is. Write for someone who hasn't been following AI news closely and wants genuine understanding, not jargon or hype. Base this only on the headline and description given; don't invent specifics that aren't there.
 
-Respond with ONLY a JSON array of strings, no other text.`;
+Return 3 to 6 items - fewer is fine if little is truly significant, and an empty list if nothing qualifies. For each item, give the number of the headline it's based on, from the numbered list, so it can be linked back to its source.`;
 
   const openAiResponse = await fetch(OPENAI_RESPONSES_URL, {
     method: 'POST',
@@ -215,7 +216,33 @@ Respond with ONLY a JSON array of strings, no other text.`;
       instructions,
       input: articleLines,
       stream: false,
-      max_output_tokens: 500,
+      max_output_tokens: 1200,
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'ai_digest',
+          strict: true,
+          schema: {
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    number: { type: 'integer' },
+                    summary: { type: 'string' },
+                  },
+                  required: ['number', 'summary'],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ['items'],
+            additionalProperties: false,
+          },
+        },
+      },
     }),
   });
 
@@ -224,7 +251,22 @@ Respond with ONLY a JSON array of strings, no other text.`;
     throw new Error(`OpenAI returned ${openAiResponse.status}: ${errorText.slice(0, 300)}`);
   }
 
-  return parseBullets(extractOutputText(await openAiResponse.json()));
+  const data = await openAiResponse.json();
+  let items;
+  try {
+    items = JSON.parse(extractOutputText(data))?.items;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(items)) return [];
+
+  return items
+    .map(({ number, summary }) => {
+      const article = articles[number - 1];
+      if (!article || !summary) return null;
+      return { summary: String(summary).trim(), link: article.link, publisher: article.publisher };
+    })
+    .filter(Boolean);
 }
 
 export default async function handler(request, response) {

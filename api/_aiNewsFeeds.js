@@ -54,6 +54,7 @@ function parseFeed(xml, publisher) {
       title: stripHtml(field('title')),
       link: decodeXml(field('link'))?.trim(),
       publishedAt: field('pubDate') ? new Date(field('pubDate')).toISOString() : null,
+      description: stripHtml(field('content:encoded') || field('description')).slice(0, 500),
       publisher,
     };
   });
@@ -61,10 +62,13 @@ function parseFeed(xml, publisher) {
   const fromAtom = entries.map((entry) => {
     const linkMatch = entry.match(/<link[^>]*href="([^"]*)"[^>]*\/?>/);
     const published = entry.match(/<(?:published|updated)>([\s\S]*?)<\/(?:published|updated)>/)?.[1];
+    const summary = entry.match(/<summary[^>]*>([\s\S]*?)<\/summary>/)?.[1]
+      || entry.match(/<content[^>]*>([\s\S]*?)<\/content>/)?.[1];
     return {
       title: stripHtml(entry.match(/<title[^>]*>([\s\S]*?)<\/title>/)?.[1]),
       link: linkMatch ? decodeXml(linkMatch[1]) : null,
       publishedAt: published ? new Date(published).toISOString() : null,
+      description: stripHtml(summary).slice(0, 500),
       publisher,
     };
   });

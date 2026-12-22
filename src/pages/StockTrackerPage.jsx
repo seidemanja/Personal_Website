@@ -1914,7 +1914,16 @@ export default function StockTrackerPage() {
           </p>
           {aiNewsDigest?.length ? (
             <ul className={styles.digestList}>
-              {aiNewsDigest.map((bullet, index) => <li key={index}>{bullet}</li>)}
+              {aiNewsDigest.map((item, index) => (
+                <li key={index}>
+                  {item.summary}{' '}
+                  {item.link ? (
+                    <a href={item.link} target="_blank" rel="noopener noreferrer">
+                      ({item.publisher || 'source'})
+                    </a>
+                  ) : null}
+                </li>
+              ))}
             </ul>
           ) : aiNewsDigest === null ? (
             <p className={styles.muted}>Summarizing today's AI news…</p>
