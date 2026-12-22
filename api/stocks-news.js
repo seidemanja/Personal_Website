@@ -2,6 +2,8 @@ import { requireSession } from './_stocksAuth.js';
 import { marketTruthPosts } from './_truthMarket.js';
 import { searchNews, searchSymbolNews, mergeArticles } from './_yahooNews.js';
 import { getSp500List } from './_sp500Universe.js';
+import { incrementalItems, shortHash } from './_incrementalDigest.js';
+import { kvGet, kvSet } from './_kv.js';
 import { economicCalendar } from './_economicCalendar.js';
 import { fetchAiNewsArticles } from './_aiNewsFeeds.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
@@ -115,6 +117,10 @@ async function buildTickerChanges(symbol, since) {
     .filter(a => new Date(a.publishedAt).getTime() > since)
     .slice(0, 10);
   if (!articles.length) return [];
+  // The same set of articles always yields the same summary - reuse it instead of paying again.
+  const memoKey = `stocks:news:changes:v1:${symbol}:${shortHash(articles.map((a) => a.uuid || a.link).sort().join('|'))}`;
+  const memo = await kvGet(memoKey).catch(() => null);
+  if (memo?.bullets && Date.now() - memo.at < 24 * 3600000) return memo.bullets;
   if (!process.env.OPENAI_API_KEY) throw new Error('OpenAI API key is not configured');
   const response = await fetch(OPENAI_RESPONSES_URL, {
     method: 'POST',
@@ -128,7 +134,9 @@ async function buildTickerChanges(symbol, since) {
     signal: AbortSignal.timeout(12000),
   });
   if (!response.ok) throw new Error('Summary unavailable');
-  return parseBullets(extractOutputText(await response.json())).slice(0, 3);
+  const bullets = parseBullets(extractOutputText(await response.json())).slice(0, 3);
+  await kvSet(memoKey, { bullets, at: Date.now() }).catch(() => {});
+  return bullets;
 }
 
 async function buildDigest(symbols) {
@@ -149,6 +157,18 @@ async function buildDigest(symbols) {
     return [];
   }
 
+  const key = `stocks:news:digest:v1:${shortHash([...symbols].sort().join(','))}`;
+  const result = await incrementalItems({
+    key,
+    articles: combined,
+    windowHours: NEWS_WINDOW_HOURS,
+    maxItems: 6,
+    summarize: ({ articles, existingItems, mode }) => summarizeDigest(articles, existingItems, mode, symbols),
+  });
+  return result.items;
+}
+
+async function summarizeDigest(combined, existingItems, mode, symbols) {
   if (!process.env.OPENAI_API_KEY) {
     throw new Error('OpenAI API key is not configured');
   }
@@ -172,7 +192,13 @@ async function buildDigest(symbols) {
 
 Pick ONLY the handful of items that truly matter: stories moving the whole market significantly (Fed/rate decisions, major economic data like jobs or inflation reports, broad market rallies/selloffs), or stories driving a big move in one of the user's specific watchlist tickers. Skip routine, minor, or speculative items.
 
-For each item you pick, write one brief bullet: what happened (today or very recently) and the likely implication for stocks, if any. Keep each bullet to one short sentence. Return 2 to 5 bullets - fewer is fine if little is truly significant, and return an empty array if nothing qualifies.
+For each item you pick, write one brief bullet: what happened (today or very recently) and the likely implication for stocks, if any. Keep each bullet to one short sentence. ${
+    mode === 'incremental'
+      ? 'These headlines are NEW since the bullets already written (listed below). Return 0 to 3 bullets, only for genuinely new and significant developments - never repeat or restate something already reported, and return an empty array if nothing new qualifies.'
+      : 'Return 2 to 5 bullets - fewer is fine if little is truly significant, and return an empty array if nothing qualifies.'
+  }${
+    existingItems.length ? `\n\nAlready reported:\n${existingItems.map((item) => `- ${item}`).join('\n')}` : ''
+  }
 
 Respond with ONLY a JSON array of strings, no other text.`;
 
@@ -200,7 +226,7 @@ Respond with ONLY a JSON array of strings, no other text.`;
   return parseBullets(extractOutputText(data));
 }
 
-async function buildAiDigest(articles) {
+async function buildAiDigest(articles, existingItems = [], mode = 'full') {
   if (!articles.length) return [];
   if (!process.env.OPENAI_API_KEY) throw new Error('OpenAI API key is not configured');
 
@@ -219,7 +245,13 @@ Pick ONLY the handful of items that are genuinely the biggest AI developments: m
 
 For each item you pick, write 2-3 sentences, not one: say what happened, and if it's a new model, product, or feature, explain specifically what it does or what new capability it adds (not just that it "launched") - then explain why it matters or what the likely implication is. Write for someone who hasn't been following AI news closely and wants genuine understanding, not jargon or hype. Base this only on the headline and description given; don't invent specifics that aren't there.
 
-Return 3 to 6 items - fewer is fine if little is truly significant, and an empty list if nothing qualifies. For each item, give the number of the headline it's based on, from the numbered list, so it can be linked back to its source.`;
+${
+    mode === 'incremental'
+      ? 'These headlines are NEW since the items already written (listed below). Return 0 to 3 items, only for genuinely new and significant developments - never repeat or restate something already covered, and return an empty list if nothing new qualifies.'
+      : 'Return 3 to 6 items - fewer is fine if little is truly significant, and an empty list if nothing qualifies.'
+  } For each item, give the number of the headline it's based on, from the numbered list, so it can be linked back to its source.${
+    existingItems.length ? `\n\nAlready covered:\n${existingItems.map((item) => `- ${item.summary}`).join('\n')}` : ''
+  }`;
 
   const openAiResponse = await fetch(OPENAI_RESPONSES_URL, {
     method: 'POST',
@@ -307,7 +339,16 @@ export default async function handler(request, response) {
     }
     let bullets = [];
     try {
-      bullets = await buildAiDigest(articles);
+      bullets = (
+        await incrementalItems({
+          key: 'stocks:news:ai:v1',
+          articles,
+          windowHours: AI_NEWS_WINDOW_HOURS,
+          fullRefreshNew: 20,
+          maxItems: 8,
+          summarize: ({ articles: batch, existingItems, mode }) => buildAiDigest(batch, existingItems, mode),
+        })
+      ).items;
     } catch {
       // A digest failure shouldn't hide the raw article list.
     }

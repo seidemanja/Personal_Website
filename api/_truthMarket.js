@@ -1,4 +1,7 @@
 import { resolveModel } from '../server/ai/modelConfig.js';
+import { kvGet, kvSet } from './_kv.js';
+
+const CLASSIFIED_KEY = 'stocks:news:truth:v1';
 
 const FEED_URL = 'https://www.trumpstruth.org/feed';
 const CACHE_MS = 60 * 1000;
@@ -28,20 +31,9 @@ export function parseTruthFeed(xml, now = Date.now()) {
   });
 }
 
-export async function marketTruthPosts() {
-  if (cache && Date.now() - cache.at < CACHE_MS) return cache.posts;
-  const response = await fetch(FEED_URL, { signal: AbortSignal.timeout(7000) });
-  if (!response.ok) throw new Error('Truth archive unavailable');
-  const posts = parseTruthFeed(await response.text());
-  const fingerprint = JSON.stringify(posts);
-  if (cache?.fingerprint === fingerprint) {
-    cache.at = Date.now();
-    return cache.posts;
-  }
-  if (!posts.length) {
-    cache = { at: Date.now(), fingerprint, posts: [] };
-    return [];
-  }
+// Returns Map(id -> one-sentence reason) for the posts that explicitly mention
+// the market, a ticker, or a public company.
+async function classifyPosts(posts) {
   if (!process.env.OPENAI_API_KEY) throw new Error('Classification unavailable');
   const result = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
@@ -65,9 +57,48 @@ export async function marketTruthPosts() {
   const output = data.output_text || (data.output || []).flatMap(x => x.content || []).filter(x => x.type === 'output_text').map(x => x.text).join('');
   const matches = JSON.parse(output).matches;
   const summaries = new Map(matches.map(m => [m.id, m.summary]));
-  const selected = posts.filter(p => summaries.has(p.id)).map(({ id, url, publishedAt, type }) => ({
-    id, url, publishedAt, type, summary: summaries.get(id),
-  }));
-  cache = { at: Date.now(), fingerprint, posts: selected };
+  return summaries;
+}
+
+export async function marketTruthPosts() {
+  if (cache && Date.now() - cache.at < CACHE_MS) return cache.posts;
+  const response = await fetch(FEED_URL, { signal: AbortSignal.timeout(7000) });
+  if (!response.ok) throw new Error('Truth archive unavailable');
+  const posts = parseTruthFeed(await response.text());
+  const fingerprint = JSON.stringify(posts);
+  if (cache?.fingerprint === fingerprint) {
+    cache.at = Date.now();
+    return cache.posts;
+  }
+  if (!posts.length) {
+    cache = { at: Date.now(), fingerprint, posts: [] };
+    return [];
+  }
+  // Each post is classified once and remembered, so only posts not seen
+  // before are ever sent to the AI.
+  const stored = (await kvGet(CLASSIFIED_KEY).catch(() => null)) || { classified: {} };
+  const classified = {};
+  for (const post of posts) {
+    if (stored.classified[post.id] !== undefined) classified[post.id] = stored.classified[post.id];
+  }
+  const unseen = posts.filter((post) => classified[post.id] === undefined);
+  let incomplete = false;
+
+  if (unseen.length) {
+    try {
+      const summaries = await classifyPosts(unseen);
+      for (const post of unseen) classified[post.id] = summaries.get(post.id) ?? null;
+      await kvSet(CLASSIFIED_KEY, { classified }).catch(() => {});
+    } catch (error) {
+      // Show what is already classified rather than failing - unless nothing is.
+      if (!Object.keys(classified).length) throw error;
+      incomplete = true;
+    }
+  }
+
+  const selected = posts
+    .filter((post) => classified[post.id])
+    .map(({ id, url, publishedAt, type }) => ({ id, url, publishedAt, type, summary: classified[id] }));
+  if (!incomplete) cache = { at: Date.now(), fingerprint, posts: selected };
   return selected;
 }
