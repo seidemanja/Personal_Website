@@ -85,11 +85,30 @@ function chunk(array, size) {
   return out;
 }
 
+// Fetches both general recent news and news specifically about the latest
+// earnings report for each symbol - a headline P/E or ROE can look better
+// (or worse) than the core business really is because of a one-time item
+// (an asset sale, a legal settlement, a mark-to-market gain on an equity
+// stake, etc.), and that's usually only visible in earnings-report coverage,
+// not in the fundamentals numbers themselves.
 async function fetchNewsForSymbols(symbols) {
-  const settled = await Promise.allSettled(symbols.map((s) => searchNews(s, 4)));
+  const settled = await Promise.allSettled(
+    symbols.flatMap((s) => [searchNews(s, 4), searchNews(`${s} earnings report`, 4)]),
+  );
+
   const map = {};
-  settled.forEach((r, i) => {
-    map[symbols[i]] = r.status === 'fulfilled' ? r.value.slice(0, 3) : [];
+  symbols.forEach((symbol, i) => {
+    const general = settled[i * 2].status === 'fulfilled' ? settled[i * 2].value : [];
+    const earnings = settled[i * 2 + 1].status === 'fulfilled' ? settled[i * 2 + 1].value : [];
+
+    const seen = new Set();
+    const merged = [...earnings, ...general].filter((article) => {
+      if (seen.has(article.link)) return false;
+      seen.add(article.link);
+      return true;
+    });
+
+    map[symbol] = merged.slice(0, 5);
   });
   return map;
 }
@@ -138,10 +157,14 @@ async function judgeBatch(candidates, newsMap, mode) {
     mode === 'opportunity'
       ? `You are evaluating stocks the way Warren Buffett and Charlie Munger would: a durable economic moat (pricing power, brand, switching costs, scale), consistently high and stable return on equity, a conservative balance sheet (low debt), predictable (not just high) earnings growth, and - critically - a real margin of safety between the current price and what the business is actually worth, not just a statistically low P/E. "A wonderful company at a fair price beats a fair company at a wonderful price."
 
+Before trusting the fundamentals below at face value, use the recent headlines (including any specifically about the latest earnings report) to check whether reported earnings, margins, or growth are distorted by something that isn't the core operating business - a one-time gain or loss, an asset sale, a legal settlement, an acquisition's accounting effects, or a mark-to-market swing on an equity stake the company holds in another business. Buffett has repeatedly told his own shareholders to look past exactly this kind of GAAP noise in Berkshire's own reported earnings. If a headline P/E or ROE looks better (or worse) than the underlying business really is for this reason, judge the business on what you can tell about its real operating economics instead, and say so in the thesis.
+
 For each candidate below, decide if it is a genuine opportunity Buffett or Munger would actually act on right now, considering both the fundamentals and the recent headlines (which may reveal risks or catalysts the numbers alone don't show). Hold this to their real bar, not a lenient one: they passed on the overwhelming majority of businesses they ever looked at, and have gone years at a time holding cash rather than buying anything, specifically because nothing cleared their bar. It is completely fine, and expected, for you to keep none of these candidates, or only one or two, if that's genuinely what the evidence supports - do not keep something just to have something to show. Keep it only if the moat is real and durable (not just decent margins for now), the quality is genuinely high and consistent (not merely passing a minimum threshold), and the discount to what the business is actually worth is real and substantial - not a technicality. Set keep to false for anything that is merely good, merely cheap-looking, or has any real doubt attached to the moat or the price.
 
 For items you keep, write a 2-4 sentence thesis: what the moat/quality case is, why the price looks attractively below the business's worth, and any risk worth flagging from the recent news. For items you reject, you can still set a brief thesis explaining why, or leave it short.`
       : `You are evaluating stocks the way Warren Buffett and Charlie Munger would, specifically looking for ones that currently look overvalued - priced for perfection, or priced well above what the business's actual quality and growth can justify, considering recent headlines as well as the fundamentals.
+
+Before trusting the fundamentals below at face value, use the recent headlines (including any specifically about the latest earnings report) to check whether reported earnings, margins, or growth are flattered by something that isn't the core operating business - a one-time gain, an asset sale, or a mark-to-market swing on an investment the company holds. A stock that looks expensive even on numbers that are themselves inflated by a one-time item is more overvalued than the headline multiple already suggests, not less - note this in the thesis if it applies.
 
 For each candidate below, decide if it genuinely looks overvalued enough to be worth flagging (not just "a bit pricey" - genuinely stretched). Set keep to false if it's merely fairly valued or only mildly rich.
 
