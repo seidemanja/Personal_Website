@@ -856,7 +856,7 @@ function ListsOverview({ lists, onOpen, onCreate }) {
       </form>
 
       {lists.length === 0 ? (
-        <p className={styles.muted}>No lists yet. Create one above, or save a stock to a new list from Lookup.</p>
+        <p className={styles.muted}>No lists yet. Create one above, or save a stock to a new list from Markets.</p>
       ) : (
         <div className={styles.listChips}>
           {lists.map((list) => (
@@ -1714,7 +1714,7 @@ export default function StockTrackerPage() {
           className={tab === 'lookup' ? styles.tabActive : styles.tab}
           onClick={() => setTab('lookup')}
         >
-          Lookup
+          Markets
         </button>
         <button
           type="button"
