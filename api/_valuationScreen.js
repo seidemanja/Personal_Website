@@ -10,6 +10,7 @@ import { searchSymbolNews } from './_yahooNews.js';
 import {
   getLatestEarningsRelease,
   getFinancialHistory,
+  getInsurerHistory,
   getAnnualReport,
   getAnnualReportFullText,
   searchAnnualReport,
@@ -27,7 +28,7 @@ const OPPORTUNITY_BATCH_SIZE = 2;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 10;
+const PROMPT_VERSION = 11;
 // Parallel AI calls are capped (a burst of large requests risks rate limits),
 // and a deadline stops new calls before the function's time budget runs out.
 const JUDGE_CONCURRENCY = 4;
@@ -352,6 +353,28 @@ function formatMoney(value) {
   return `${sign}$${abs.toFixed(0)}`;
 }
 
+function isInsurer(c, profile) {
+  return sectorProfile(c.sector, profile?.industry)?.label === 'Insurance';
+}
+
+function describeInsurer(h) {
+  const money = (v) => formatMoney(v);
+  const rows = h.years
+    .map(
+      (y) =>
+        `${y.year}: premiums ${money(y.premiums)}, loss ratio ${formatPct(y.lossRatio)}, all-in cost ratio ${formatPct(y.allInCostRatio)}, claim reserves ${money(y.reserves)}${
+          y.priorYearDevelopment != null ? `, prior-year development ${money(y.priorYearDevelopment)}` : ''
+        }`,
+    )
+    .join(' | ');
+  return [
+    `Insurer statistics computed from the SEC-tagged statements for ${h.firstYear}-${h.lastYear} (approximations: the loss ratio is net claims incurred over premiums earned; the all-in cost ratio is all benefits, losses and expenses over premiums earned, which also contains small non-underwriting costs so it runs a little above the company's own combined ratio - where the 10-K states the company's own combined ratio, prefer that figure and use these for the multi-year trend; a company with large fee, service or investment-management revenue beyond premiums, or with non-insurance segments, will show an inflated all-in cost ratio, so judge the trend and level with that in mind). Year by year - ${rows}`,
+    `Summary: median loss ratio ${formatPct(h.medianLossRatio)}; all-in cost ratio median ${formatPct(h.medianAllInCostRatio)} (best ${formatPct(h.bestAllInCostRatio)}, worst ${formatPct(h.worstAllInCostRatio)}), above 100% in ${h.yearsAllInOver100} of ${h.yearsWithAllIn} years; premiums grew ${formatPct(h.premiumsCagr)} a year and claim reserves (the float) grew ${formatPct(h.reservesCagr)} a year. ${
+      h.developmentYears ? `Prior-year reserve development is tagged for ${h.developmentYears} of these years (positive = earlier years' losses came in worse than reserved).` : 'Prior-year reserve development is not tagged in the SEC data - rely on the 10-K text passages for it.'
+    }`,
+  ].join('\n  ');
+}
+
 function describeHistory(c, assessment) {
   if (!assessment?.available) {
     return assessment?.unreliable
@@ -417,6 +440,7 @@ function describeCandidate(c, context) {
     `Revenue growth ${formatPct(c.revenueGrowth)}, earnings growth ${formatPct(c.earningsGrowth)}, FCF yield ${formatPct(c.fcfYield)}`,
   );
   if (assessments) lines.push(describeHistory(c, assessments[c.symbol]));
+  if (context.insurers?.[c.symbol]) lines.push(describeInsurer(context.insurers[c.symbol]));
   const lens = sectorProfile(c.sector, profile?.industry);
   if (lens) lines.push(`How Buffett and Munger judged this kind of business (${lens.label}): ${lens.guidance}`);
   const report = reports?.[c.symbol];
@@ -508,7 +532,7 @@ Hold this to their real bar. They passed on the overwhelming majority of busines
 
 Each candidate also carries a note on how Buffett and Munger judged that particular kind of business (an insurer is judged differently from a software company or a utility). Apply it: it names the specific measures that matter for that industry and the traps they watched for.
 
-They read the actual annual report, not summaries. Use the excerpts of the company's latest 10-K provided (business, risk factors, management's discussion) to check what the business really is and how management describes its own results, strategy, and capital allocation, and to find risks the headline numbers hide. The 10-K excerpts are only the opening of each section. A targeted search of the whole filing is also provided: it looks for the specific issues the recent news raises plus a standard list of red flags (litigation, restatements, going-concern doubt, customer concentration, impairments, related-party dealings). The first topic in that search is the filing's own description of its lawsuits, investigations and settlements (the legal-contingency note): read it for what is actually alleged, who is suing or investigating, the status, and any amounts accrued or estimated, and weigh whether it could threaten the business, its reputation with customers, or its regulators' goodwill. If it is empty, the filing describes no material litigation. Cross-check the news against what the company itself discloses - a serious issue in the headlines that the filing is silent on, or one the filing discloses that the headlines treat lightly, both matter. Where an excerpt or search is missing, say your view rests on less information.
+They read the actual annual report, not summaries. Use the excerpts of the company's latest 10-K provided (business, risk factors, management's discussion) to check what the business really is and how management describes its own results, strategy, and capital allocation, and to find risks the headline numbers hide. The 10-K excerpts are only the opening of each section. A targeted search of the whole filing is also provided: it looks for the specific issues the recent news raises plus a standard list of red flags (litigation, restatements, going-concern doubt, customer concentration, impairments, related-party dealings). The first topic in that search is the filing's own description of its lawsuits, investigations and settlements (the legal-contingency note): read it for what is actually alleged, who is suing or investigating, the status, and any amounts accrued or estimated, and weigh whether it could threaten the business, its reputation with customers, or its regulators' goodwill. If it is empty, the filing describes no material litigation. For insurers you are also given a ten-year underwriting record computed from the SEC statements (loss ratio, all-in cost ratio, claim reserves, prior-year development where tagged): use it for the multi-year trend in underwriting discipline and float growth, and say so in dataGaps if a piece of it is missing. Cross-check the news against what the company itself discloses - a serious issue in the headlines that the filing is silent on, or one the filing discloses that the headlines treat lightly, both matter. Where an excerpt or search is missing, say your view rests on less information.
 
 For every candidate (kept or not) fill in:
 - business: one short paragraph (2-4 sentences) in plain language on what the company actually does and how it makes money, based on the profile provided.
@@ -616,6 +640,9 @@ function dataGapsFor(c, context) {
     if (Number(history.lastYear) < new Date().getFullYear() - 2) {
       gaps.push(`The SEC financial record ends in ${history.lastYear}, so it may be out of date.`);
     }
+  }
+  if (context.insurers && isInsurer(c, context.profiles?.[c.symbol]) && !context.insurers[c.symbol]) {
+    gaps.push('No multi-year insurance statistics (loss ratio, cost ratio, reserves) could be computed from the SEC statements.');
   }
   const report = context.reports?.[c.symbol];
   if (!report) gaps.push('The latest 10-K could not be read.');
@@ -1065,9 +1092,15 @@ export async function rebuildValuations() {
     ]);
     const profiles = Object.fromEntries(profileMap);
     const reports = Object.fromEntries(reportMap);
+    // Insurers get a ten-year underwriting record (loss and cost ratios,
+    // reserves) built from SEC statements - automatically, for any insurer
+    // that reaches the shortlist.
+    const insurerCandidates = opportunities.filter((c) => isInsurer(c, profiles[c.symbol]));
+    const insurerMap = await mapPool(insurerCandidates, 3, (c) => getInsurerHistory(c.symbol));
+    const insurers = Object.fromEntries(insurerCandidates.map((c) => [c.symbol, insurerMap.get(c.symbol) || null]));
 
     const verdictCache = (await kvGet(VERDICTS_KEY).catch(() => null)) || {};
-    const context = { newsMap, earningsMap, assessments, profiles, reports, targeted: {} };
+    const context = { newsMap, earningsMap, assessments, profiles, reports, insurers, targeted: {} };
     context.enrich = async (toJudge) => {
       Object.assign(context.targeted, await buildTargetedSearch(toJudge, newsMap, earningsMap, profiles));
     };
@@ -1084,7 +1117,7 @@ export async function rebuildValuations() {
       generatedAt: Date.now(),
       lastAttemptError: null,
     };
-    const overvaluedContext = { ...context, assessments: null, reports: null, targeted: null, enrich: null };
+    const overvaluedContext = { ...context, assessments: null, reports: null, insurers: null, targeted: null, enrich: null };
 
     if (judgeMode() === 'external') {
       const { pendingCount, metaByMode } = await prepareExternalJudgment(

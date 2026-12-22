@@ -271,6 +271,85 @@ export async function getFinancialHistory(symbol) {
 }
 
 // ---------------------------------------------------------------------------
+// Insurer statistics
+//
+// Buffett and Munger judged insurers on underwriting discipline over many
+// years - how much it cost to write the business, whether the claim reserves
+// proved adequate, how the float (claim reserves) grew - not on one year's
+// profit. A company's own combined ratio is in its 10-K text for only a few
+// years, so this builds a ten-year view from the tagged statements: loss ratio
+// (net claims incurred / premiums earned), all-in cost ratio (all benefits,
+// losses and expenses / premiums earned - an approximation that also contains
+// small non-underwriting costs, so it runs a little above the company's own
+// combined ratio), claim reserves (the float) and, where tagged, prior-year
+// reserve development (positive = earlier years' losses came in worse).
+// ---------------------------------------------------------------------------
+
+const INSURER_CONCEPTS = {
+  premiums: ['PremiumsEarnedNet', 'PremiumsEarnedNetPropertyAndCasualty'],
+  claims: ['PolicyholderBenefitsAndClaimsIncurredNet', 'IncurredClaimsPropertyCasualtyLiability'],
+  totalCosts: ['BenefitsLossesAndExpenses'],
+  reserves: ['LiabilityForClaimsAndClaimsAdjustmentExpense'],
+  priorYear: ['SupplementalInformationForPropertyCasualtyInsuranceUnderwritersPriorYearClaimsAndClaimsAdjustmentExpense'],
+};
+
+function saneRatio(value) {
+  return value != null && Number.isFinite(value) && value > 0.2 && value < 3 ? value : null;
+}
+
+function cagr(first, last, years) {
+  return first > 0 && last > 0 && years >= 4 ? Math.pow(last / first, 1 / years) - 1 : null;
+}
+
+export async function getInsurerHistory(symbol) {
+  const cikMap = await getTickerToCikMap();
+  const cik = cikMap[symbol];
+  if (!cik) return null;
+  const data = await (await secFetch(`https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`)).json();
+  const facts = data?.facts;
+  if (!facts) return null;
+
+  const premiums = annualSeries(facts, INSURER_CONCEPTS.premiums, { flow: true });
+  const claims = annualSeries(facts, INSURER_CONCEPTS.claims, { flow: true });
+  const totalCosts = annualSeries(facts, INSURER_CONCEPTS.totalCosts, { flow: true });
+  const reserves = annualSeries(facts, INSURER_CONCEPTS.reserves, { flow: false });
+  const priorYear = annualSeries(facts, INSURER_CONCEPTS.priorYear, { flow: true });
+
+  const ends = Object.keys(premiums).filter((end) => claims[end] != null).sort().slice(-10);
+  if (ends.length < 4) return null;
+
+  const years = ends.map((end) => ({
+    year: end.slice(0, 4),
+    premiums: premiums[end],
+    lossRatio: saneRatio(claims[end] / premiums[end]),
+    allInCostRatio: totalCosts[end] != null ? saneRatio(totalCosts[end] / premiums[end]) : null,
+    reserves: reserves[end] ?? null,
+    priorYearDevelopment: priorYear[end] ?? null,
+  }));
+
+  const allIn = years.map((y) => y.allInCostRatio).filter((v) => v != null);
+  const losses = years.map((y) => y.lossRatio).filter((v) => v != null);
+  const withReserves = years.filter((y) => y.reserves != null);
+  const span = Number(years[years.length - 1].year) - Number(years[0].year);
+  const reserveSpan = withReserves.length >= 2 ? Number(withReserves[withReserves.length - 1].year) - Number(withReserves[0].year) : 0;
+
+  return {
+    firstYear: years[0].year,
+    lastYear: years[years.length - 1].year,
+    years,
+    medianLossRatio: median(losses),
+    medianAllInCostRatio: median(allIn),
+    bestAllInCostRatio: allIn.length ? Math.min(...allIn) : null,
+    worstAllInCostRatio: allIn.length ? Math.max(...allIn) : null,
+    yearsAllInOver100: allIn.filter((v) => v > 1).length,
+    yearsWithAllIn: allIn.length,
+    premiumsCagr: cagr(years[0].premiums, years[years.length - 1].premiums, span),
+    reservesCagr: reserveSpan >= 4 ? cagr(withReserves[0].reserves, withReserves[withReserves.length - 1].reserves, reserveSpan) : null,
+    developmentYears: years.filter((y) => y.priorYearDevelopment != null).length,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The annual report (10-K)
 //
 // Buffett and Munger read annual reports - the company's and its competitors' -
