@@ -220,6 +220,14 @@ function formatPercent(value) {
   return `${sign}${value.toFixed(2)}%`;
 }
 
+function formatFractionPercent(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return '—';
+  }
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${(value * 100).toFixed(1)}%`;
+}
+
 function percentClassName(value) {
   if (typeof value !== 'number') {
     return '';
@@ -1404,6 +1412,7 @@ export default function StockTrackerPage() {
   const [newsDigest, setNewsDigest] = useState(null);
   const [aiNewsDigest, setAiNewsDigest] = useState(null);
   const [aiNewsArticles, setAiNewsArticles] = useState(null);
+  const [valuations, setValuations] = useState(null);
   const [economicEvents, setEconomicEvents] = useState(null);
   const [calendarError, setCalendarError] = useState(false);
 
@@ -1597,6 +1606,21 @@ export default function StockTrackerPage() {
     };
   }, [authState]);
 
+  useEffect(() => {
+    if (authState !== 'in') return undefined;
+    let cancelled = false;
+    callStocksApi('/api/stocks-data?valuations=1')
+      .then((body) => {
+        if (!cancelled) setValuations(body);
+      })
+      .catch(() => {
+        if (!cancelled) setValuations({ opportunities: [], overvalued: [], generatedAt: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState]);
+
   const handleLookup = (event) => {
     event.preventDefault();
     const query = searchInput.trim();
@@ -1732,6 +1756,13 @@ export default function StockTrackerPage() {
           onClick={() => setTab('ai-news')}
         >
           AI News
+        </button>
+        <button
+          type="button"
+          className={tab === 'valuations' ? styles.tabActive : styles.tab}
+          onClick={() => setTab('valuations')}
+        >
+          Valuations
         </button>
       </nav>
 
@@ -1945,6 +1976,93 @@ export default function StockTrackerPage() {
             Mollick) - recency varies by how often each one actually posts.
           </p>
           <NewsFeed articles={aiNewsArticles} emptyText="No recent AI headlines found." />
+        </div>
+      ) : null}
+
+      {tab === 'valuations' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Opportunities</h2>
+          <p className={styles.muted}>
+            S&amp;P 500 stocks that currently look like genuine opportunities the
+            way Warren Buffett and Charlie Munger would judge them: a real
+            moat, consistent quality, and an actual margin of safety in the
+            price - not just a statistically low P/E. Nothing middle-of-the-road
+            is shown.
+            {valuations?.generatedAt ? (
+              <> Last updated {new Date(valuations.generatedAt).toLocaleString()}.</>
+            ) : null}
+          </p>
+          {valuations === null ? (
+            <p className={styles.muted}>Loading…</p>
+          ) : valuations.generatedAt == null ? (
+            <p className={styles.muted}>
+              No analysis yet - the first daily scan hasn't run. Check back after it does.
+            </p>
+          ) : valuations.opportunities?.length ? (
+            <div className={styles.valuationList}>
+              {valuations.opportunities.map((item) => (
+                <button
+                  type="button"
+                  key={item.symbol}
+                  className={styles.valuationCard}
+                  onClick={() => openSymbolFromSearch(item.symbol)}
+                >
+                  <div className={styles.valuationCardHeader}>
+                    <strong>{item.symbol}</strong>
+                    <span className={styles.muted}>{item.name}</span>
+                    {item.price != null ? <span>${item.price.toFixed(2)}</span> : null}
+                  </div>
+                  <div className={styles.valuationCardStats}>
+                    {item.trailingPE != null ? <span>P/E {item.trailingPE.toFixed(1)}</span> : null}
+                    {item.roe != null ? <span>ROE {formatFractionPercent(item.roe)}</span> : null}
+                  </div>
+                  <p>{item.thesis}</p>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className={styles.muted}>
+              Nothing clears the bar right now - that's expected in an expensive market.
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      {tab === 'valuations' ? (
+        <div className={styles.section}>
+          <h2 className={styles.newsSectionHeading}>Overvalued</h2>
+          <p className={styles.muted}>
+            Stocks that currently look priced for a best-case outcome well
+            beyond what their fundamentals justify - flagged separately from
+            opportunities above.
+          </p>
+          {valuations === null ? (
+            <p className={styles.muted}>Loading…</p>
+          ) : valuations.overvalued?.length ? (
+            <div className={styles.valuationList}>
+              {valuations.overvalued.map((item) => (
+                <button
+                  type="button"
+                  key={item.symbol}
+                  className={styles.valuationCard}
+                  onClick={() => openSymbolFromSearch(item.symbol)}
+                >
+                  <div className={styles.valuationCardHeader}>
+                    <strong>{item.symbol}</strong>
+                    <span className={styles.muted}>{item.name}</span>
+                    {item.price != null ? <span>${item.price.toFixed(2)}</span> : null}
+                  </div>
+                  <div className={styles.valuationCardStats}>
+                    {item.trailingPE != null ? <span>P/E {item.trailingPE.toFixed(1)}</span> : null}
+                    {item.roe != null ? <span>ROE {formatFractionPercent(item.roe)}</span> : null}
+                  </div>
+                  <p>{item.thesis}</p>
+                </button>
+              ))}
+            </div>
+          ) : valuations.generatedAt != null ? (
+            <p className={styles.muted}>Nothing stands out as conspicuously overvalued right now.</p>
+          ) : null}
         </div>
       ) : null}
 

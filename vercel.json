@@ -13,8 +13,17 @@
   "functions": {
     "api/ai-chat.js": {
       "includeFiles": "server/knowledge/**"
+    },
+    "api/stocks-data.js": {
+      "maxDuration": 120
     }
   },
+  "crons": [
+    {
+      "path": "/api/stocks-data?rebuildValuations=1",
+      "schedule": "0 11 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/resume",

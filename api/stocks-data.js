@@ -1,13 +1,9 @@
 import { requireSession } from './_stocksAuth.js';
+import { kvGet, kvSet, kvConfigured } from './_kv.js';
+import { getValuations, rebuildValuations } from './_valuationScreen.js';
 
 // Single-user app - one fixed key holds the whole "lists" blob.
 const STORAGE_KEY = 'stocks:lists:v1';
-
-function restConfig() {
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  return { url, token };
-}
 
 async function readJsonBody(request) {
   if (request.body && typeof request.body === 'object') {
@@ -22,7 +18,30 @@ async function readJsonBody(request) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
 }
 
+function isAuthorizedCron(request) {
+  if (!process.env.CRON_SECRET) return false;
+  const auth = request.headers?.authorization || '';
+  return auth === `Bearer ${process.env.CRON_SECRET}`;
+}
+
 export default async function handler(request, response) {
+  // Cron-triggered valuation rebuild - checked before the session gate,
+  // since Vercel Cron calls this with no browser session, only the secret.
+  if (request.query.rebuildValuations) {
+    if (!isAuthorizedCron(request)) {
+      return response.status(401).json({ error: 'Unauthorized' });
+    }
+    try {
+      const result = await rebuildValuations();
+      return response.status(200).json({ ok: true, ...result });
+    } catch (error) {
+      return response.status(502).json({
+        error: 'Valuation rebuild failed',
+        message: error instanceof Error ? error.message : undefined,
+      });
+    }
+  }
+
   if (request.method !== 'GET' && request.method !== 'POST') {
     response.setHeader('Allow', 'GET, POST');
     return response.status(405).json({ error: 'Method not allowed' });
@@ -32,27 +51,27 @@ export default async function handler(request, response) {
     return undefined;
   }
 
-  const { url, token } = restConfig();
+  if (request.query.valuations) {
+    try {
+      return response.status(200).json(await getValuations());
+    } catch (error) {
+      return response.status(502).json({
+        error: 'Could not load valuations',
+        message: error instanceof Error ? error.message : undefined,
+      });
+    }
+  }
 
-  if (!url || !token) {
+  if (!kvConfigured()) {
     return response.status(503).json({ error: 'Storage is not configured yet' });
   }
 
   if (request.method === 'GET') {
     try {
-      const upstream = await fetch(`${url}/get/${STORAGE_KEY}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-
-      if (!upstream.ok) {
-        throw new Error(`Upstream status ${upstream.status}`);
-      }
-
-      const data = await upstream.json();
-      // null/undefined result means the key has never been saved - distinct
-      // from an explicitly saved empty array, so the client can tell "never
-      // synced yet" apart from "deliberately has zero lists."
-      const lists = typeof data?.result === 'string' ? JSON.parse(data.result) : null;
+      // null means the key has never been saved - distinct from an
+      // explicitly saved empty array, so the client can tell "never synced
+      // yet" apart from "deliberately has zero lists."
+      const lists = await kvGet(STORAGE_KEY);
       return response.status(200).json({ lists });
     } catch (error) {
       return response.status(502).json({
@@ -74,16 +93,7 @@ export default async function handler(request, response) {
   }
 
   try {
-    const upstream = await fetch(`${url}/set/${STORAGE_KEY}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' },
-      body: JSON.stringify(body.lists),
-    });
-
-    if (!upstream.ok) {
-      throw new Error(`Upstream status ${upstream.status}`);
-    }
-
+    await kvSet(STORAGE_KEY, body.lists);
     return response.status(200).json({ ok: true });
   } catch (error) {
     return response.status(502).json({
