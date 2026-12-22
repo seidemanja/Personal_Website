@@ -239,3 +239,81 @@ export async function getFinancialHistory(symbol) {
     })),
   };
 }
+
+// ---------------------------------------------------------------------------
+// The annual report (10-K)
+//
+// Buffett and Munger read annual reports - the company's and its competitors' -
+// rather than relying on summaries. This pulls the sections that matter most
+// for judging a business from the company's latest 10-K: what it does (Item 1),
+// what could go wrong (Item 1A), and management's own account of the results
+// and capital allocation (Item 7).
+// ---------------------------------------------------------------------------
+
+const TENK_TTL_MS = 120 * 24 * 3600000;
+const SECTION_CHARS = { business: 7000, risks: 6000, mdna: 7000 };
+
+// Finds the section between a start and end heading. A 10-K mentions each item
+// heading twice (table of contents, then the real section), so take the
+// start/end pair that encloses the most text.
+function isRealHeading(text, match) {
+  const before = text.slice(Math.max(0, match.index - 20), match.index).toLowerCase();
+  const after = text.slice(match.index + match[0].length, match.index + match[0].length + 3);
+  // A cross-reference reads like: see "Item 1A. Risk Factors" of this report.
+  if (/[“"'‘]\s*$/.test(before) || /\b(see|in|under|and|to|of)\s*$/.test(before)) return false;
+  if (/^\s*[”"’']/.test(after)) return false;
+  return true;
+}
+
+function extractSection(text, startPattern, endPattern, maxChars) {
+  const flags = startPattern.flags.includes('g') ? startPattern.flags : startPattern.flags + 'g';
+  const starts = [...text.matchAll(new RegExp(startPattern.source, flags))].filter((m) => isRealHeading(text, m));
+  const ends = [...text.matchAll(new RegExp(endPattern.source, 'gi'))].filter((m) => isRealHeading(text, m));
+  let best = null;
+  starts.forEach((start, i) => {
+    const end = ends.find((e) => e.index > start.index + 20);
+    // A start with another start before its end is a table-of-contents entry
+    // (or a repeated heading) - the real heading is the one closest to its end.
+    const nextStart = starts[i + 1];
+    if (end && nextStart && nextStart.index < end.index) return;
+    const length = end ? end.index - start.index : Math.min(text.length - start.index, 40000);
+    if (!best || length > best.length) best = { start: start.index, length };
+  });
+  if (!best || best.length < 800) return null;
+  return text.slice(best.start, best.start + Math.min(best.length, maxChars)).trim();
+}
+
+export async function getAnnualReport(symbol) {
+  const cacheKey = `stocks:sec:10k:v2:${symbol}`;
+  const cikMap = await getTickerToCikMap();
+  const cik = cikMap[symbol];
+  if (!cik) return null;
+
+  const submissions = await (await secFetch(`https://data.sec.gov/submissions/CIK${cik}.json`)).json();
+  const recent = submissions?.filings?.recent;
+  if (!recent) return null;
+  const index = recent.form.findIndex((form) => form === '10-K');
+  if (index === -1) return null;
+
+  const accession = recent.accessionNumber[index];
+  const cached = await kvGet(cacheKey).catch(() => null);
+  if (cached?.accession === accession && Date.now() - cached.fetchedAt < TENK_TTL_MS) return cached.report;
+
+  const url = `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accession.replace(/-/g, '')}/${recent.primaryDocument[index]}`;
+  const html = await (await secFetch(url)).text();
+  const text = stripHtml(html);
+
+  const business = extractSection(text, /item\s*1\s*[.:\-–—]?\s*business/gi, /item\s*1a\s*[.:\-–—]?\s*risk\s*factors/i, SECTION_CHARS.business);
+  const risks = extractSection(text, /item\s*1a\s*[.:\-–—]?\s*risk\s*factors/gi, /item\s*1b\s*[.:\-–—]?\s*unresolved|item\s*2\s*[.:\-–—]?\s*properties/i, SECTION_CHARS.risks);
+  const mdna = extractSection(
+    text,
+    /item\s*7\s*[.:\-–—]?\s*management.{0,3}s\s*discussion/gi,
+    /item\s*7a\s*[.:\-–—]?\s*quantitative|item\s*8\s*[.:\-–—]?\s*financial\s*statements/i,
+    SECTION_CHARS.mdna,
+  );
+
+  if (!business && !risks && !mdna) return null;
+  const report = { filedDate: recent.filingDate[index], business, risks, mdna };
+  await kvSet(cacheKey, { accession, fetchedAt: Date.now(), report }).catch(() => {});
+  return report;
+}

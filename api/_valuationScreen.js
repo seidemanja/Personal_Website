@@ -7,7 +7,7 @@ import {
   getBusinessProfile,
 } from './_sp500Fundamentals.js';
 import { searchSymbolNews } from './_yahooNews.js';
-import { getLatestEarningsRelease, getFinancialHistory } from './_secFilings.js';
+import { getLatestEarningsRelease, getFinancialHistory, getAnnualReport } from './_secFilings.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
 
 const VALUATIONS_KEY = 'stocks:sp500:valuations:v1';
@@ -19,7 +19,7 @@ const OPPORTUNITY_BATCH_SIZE = 4;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 2;
+const PROMPT_VERSION = 3;
 const VERDICT_MAX_AGE_MS = 7 * 24 * 3600000;
 
 // Leverage means something different for banks/insurers (it's their raw
@@ -141,6 +141,15 @@ async function mapPool(items, concurrency, task) {
 // for financials - are worth with NO credit for any growth, capitalized at
 // the current risk-free rate (never lower than 4%). It is deliberately a
 // floor, not a forecast; Buffett and Munger don't forecast rates or growth.
+//
+// It is advisory, NOT a pass/fail gate. Buffett and Munger never applied a
+// fixed percentage discount: they estimated what a business was worth (owner
+// earnings, discounted at the long-term bond rate, with growth judged by the
+// quality of the business) and wanted a "significant" margin that grew with
+// their uncertainty - and they paid fair prices for wonderful, growing
+// businesses a zero-growth floor would have rejected. So only genuine
+// record-quality failures remove a candidate here; how much margin of safety
+// is enough is left to the judge, with these numbers in front of it.
 function assessHistory(c, history, treasuryYield) {
   if (!history) return { available: false };
 
@@ -163,17 +172,10 @@ function assessHistory(c, history, treasuryYield) {
   if (history.yearCount >= 5 && history.profitableYears < history.yearCount - 1) {
     reasons.push(`only ${history.profitableYears} of ${history.yearCount} years profitable`);
   }
-  if (history.medianRoe != null && history.medianRoe < 0.12) {
+  if (history.medianRoe != null && history.medianRoe < 0.1) {
     reasons.push(`median ROE ${(history.medianRoe * 100).toFixed(0)}% over the record`);
   }
   if (!(normalized > 0)) reasons.push('no positive normalized earnings');
-  else if (marginOfSafety != null && marginOfSafety < 0.25) {
-    reasons.push(
-      marginOfSafety >= 0
-        ? `price is only ${(marginOfSafety * 100).toFixed(0)}% below a no-growth intrinsic floor`
-        : `price is ${(-marginOfSafety * 100).toFixed(0)}% above a no-growth intrinsic floor`,
-    );
-  }
 
   return { available: true, history, normalized, intrinsicFloor, marginOfSafety, passes: reasons.length === 0, reasons };
 }
@@ -204,7 +206,7 @@ function describeHistory(c, assessment) {
   return [
     `Ten-year SEC record (${h.firstYear}-${h.lastYear}): profitable ${h.profitableYears} of ${h.yearCount} years; median ROE ${formatPct(h.medianRoe)} (lowest ${formatPct(h.minRoe)}); operating margin ranged ${formatPct(h.minOperatingMargin)} to ${formatPct(h.maxOperatingMargin)}; diluted share count change over five years ${formatPct(h.shareChangeFiveYear)}.`,
     `Year by year - ${series}`,
-    `Normalized earnings power (median of last five years) ${formatMoney(assessment.normalized)}; no-growth intrinsic floor at the current risk-free rate ${formatMoney(assessment.intrinsicFloor)} versus a market cap of ${formatMoney(c.marketCap)}.`,
+    `Normalized earnings power (median of last five years) ${formatMoney(assessment.normalized)}, which is ${formatPct(assessment.normalized / c.marketCap)} of the ${formatMoney(c.marketCap)} market cap. Valued with zero growth at the current risk-free rate that is ${formatMoney(assessment.intrinsicFloor)} (market cap is ${assessment.marginOfSafety >= 0 ? `${formatPct(assessment.marginOfSafety)} below` : `${formatPct(-assessment.marginOfSafety)} above`} that floor). The floor gives no credit for growth, so a business that really can compound will deserve more - you must judge how much, and how much cushion you would demand given how certain you are.`,
   ].join('\n  ');
 }
 
@@ -241,7 +243,7 @@ async function fetchEarningsReleases(candidates) {
 }
 
 function describeCandidate(c, context) {
-  const { newsMap, earningsMap, assessments, profiles } = context;
+  const { newsMap, earningsMap, assessments, profiles, reports } = context;
   const news = (newsMap[c.symbol] || []).map((a) => `"${a.title}"`).join('; ') || 'none found';
   const release = earningsMap?.[c.symbol];
   const profile = profiles?.[c.symbol];
@@ -256,6 +258,12 @@ function describeCandidate(c, context) {
     `Revenue growth ${formatPct(c.revenueGrowth)}, earnings growth ${formatPct(c.earningsGrowth)}, FCF yield ${formatPct(c.fcfYield)}`,
   );
   if (assessments) lines.push(describeHistory(c, assessments[c.symbol]));
+  const report = reports?.[c.symbol];
+  if (report) {
+    if (report.business) lines.push(`Annual report (10-K filed ${report.filedDate}) - Item 1, Business: ${report.business}`);
+    if (report.risks) lines.push(`Annual report - Item 1A, Risk Factors (opening): ${report.risks}`);
+    if (report.mdna) lines.push(`Annual report - Item 7, Management's Discussion and Analysis (opening): ${report.mdna}`);
+  }
   lines.push(
     `Recent headlines: ${news}`,
     release
@@ -317,9 +325,11 @@ const OPPORTUNITY_INSTRUCTIONS = `You are acting as a disciplined, skeptical War
 2. A durable moat, shown by evidence and not asserted: pricing power, brand, switching costs, scale or cost advantage, network effects. The ten-year record below is the evidence - consistent high returns on equity and steady margins through different economic conditions. A business whose margins or returns swing wildly is cyclical or commodity-like and its good years are not its earning power; they distrusted the earnings of cyclical and commodity businesses at their peak.
 3. Honest, predictable earnings that are not flattered by one-time items. Check the company's own latest earnings release and the headlines for GAAP-versus-adjusted differences, asset-sale gains, legal settlements, acquisition accounting, or mark-to-market gains on equity stakes the company holds in other businesses (Buffett routinely tells Berkshire's owners to look through exactly this kind of noise). Judge the business on its real operating economics and say so when headline numbers are distorted.
 4. Able and shareholder-oriented management: capital allocated sensibly, share count shrinking through buybacks at sensible prices rather than growing through dilution, debt modest relative to earnings, no heavy reliance on acquisitions to hide a weak core.
-5. A real margin of safety: a price meaningfully below what the business is actually worth. The figures provided give a no-growth intrinsic floor built from normalized owner earnings at the current risk-free rate; treat that as a floor and not a target. Wall Street's price target is not evidence of value. They do not forecast interest rates, the economy, or the market, so never reason from a prediction of those - and a cheap price alone, without a great business behind it, was never enough ("a wonderful company at a fair price beats a fair company at a wonderful price").
+5. A real margin of safety: a price meaningfully below what the business is actually worth. You must estimate that worth yourself, as they did: normalized owner earnings (the figures provided), judged for how durable and how growable they are given the quality of the business, valued against what the risk-free rate offers. They had no fixed percentage - they wanted a significant cushion that grew as their uncertainty grew, and they were willing to pay a fair price for a truly exceptional, predictable business but demanded a deep discount for anything less certain. The zero-growth floor provided is the most conservative reference point, not a pass/fail line. Wall Street's price target is not evidence of value. They do not forecast interest rates, the economy, or the market, so never reason from a prediction of those - and a cheap price alone, without a great business behind it, was never enough ("a wonderful company at a fair price beats a fair company at a wonderful price").
 
 Hold this to their real bar. They passed on the overwhelming majority of businesses they looked at and went years at a time holding cash because nothing met the bar. Keeping none of these candidates, or only one or two, is completely fine and expected; never keep something just to have something to show. Set keep to false for anything merely good, merely cheap-looking, outside the circle of competence, or with real doubt attached to the moat, the earnings quality, or the price.
+
+They read the actual annual report, not summaries. Use the excerpts of the company's latest 10-K provided (business, risk factors, management's discussion) to check what the business really is and how management describes its own results, strategy, and capital allocation, and to find risks the headline numbers hide. Where an excerpt is missing, say your view rests on less information.
 
 For every candidate (kept or not) fill in:
 - business: one short paragraph (2-4 sentences) in plain language on what the company actually does and how it makes money, based on the profile provided.
@@ -388,7 +398,7 @@ async function judgeBatch(candidates, context, mode) {
 function fingerprint(c, context, mode) {
   const release = context.earningsMap?.[c.symbol];
   const priceBucket = c.price > 0 ? Math.round(Math.log(c.price) / Math.log(1.1)) : 0;
-  return `${PROMPT_VERSION}|${mode}|${release?.filedDate || 'none'}|${priceBucket}`;
+  return `${PROMPT_VERSION}|${mode}|${release?.filedDate || 'none'}|${context.reports?.[c.symbol]?.filedDate || 'none'}|${priceBucket}`;
 }
 
 // Judges every candidate and returns { items, failed }. Candidates whose
@@ -524,19 +534,21 @@ export async function rebuildValuations() {
     });
 
     const judged = [...opportunities, ...overvalued];
-    const [newsMap, earningsMap, profileMap] = await Promise.all([
+    const [newsMap, earningsMap, profileMap, reportMap] = await Promise.all([
       fetchNewsForSymbols(judged),
       fetchEarningsReleases(judged),
       mapPool(opportunities, 6, (c) => getBusinessProfile(c.symbol)),
+      mapPool(opportunities, 3, (c) => getAnnualReport(c.symbol)),
     ]);
     const profiles = Object.fromEntries(profileMap);
+    const reports = Object.fromEntries(reportMap);
 
     const verdictCache = (await kvGet(VERDICTS_KEY).catch(() => null)) || {};
-    const context = { newsMap, earningsMap, assessments, profiles };
+    const context = { newsMap, earningsMap, assessments, profiles, reports };
 
     const [opportunityResult, overvaluedResult] = await Promise.all([
       runJudgment(opportunities, context, 'opportunity', verdictCache),
-      runJudgment(overvalued, { ...context, assessments: null }, 'overvalued', verdictCache),
+      runJudgment(overvalued, { ...context, assessments: null, reports: null }, 'overvalued', verdictCache),
     ]);
 
     await kvSet(VERDICTS_KEY, verdictCache).catch(() => {});

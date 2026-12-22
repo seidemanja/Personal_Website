@@ -614,7 +614,7 @@ function ValuationDetail({ info }) {
             ? `Profitable in ${info.profitableYears} of the last ${info.historyYears} years`
             : 'Ten-year record unavailable'}
           {info.medianRoe != null ? ` · median ROE ${formatFractionPercent(info.medianRoe)}` : ''}
-          {info.marginOfSafety != null ? ` · ${formatFractionPercent(info.marginOfSafety)} below a no-growth intrinsic floor` : ''}
+          {info.marginOfSafety > 0 ? ` · ${formatFractionPercent(info.marginOfSafety)} below a no-growth floor` : ''}
           {info.analyzedAt ? ` · analyzed ${formatAge(info.analyzedAt)}` : ''}
         </p>
       ) : info.analyzedAt ? (
@@ -2172,7 +2172,7 @@ export default function StockTrackerPage() {
                   <div className={styles.valuationCardStats}>
                     {item.trailingPE != null ? <span>P/E {item.trailingPE.toFixed(1)}</span> : null}
                     {item.roe != null ? <span>ROE {formatFractionPercent(item.roe)}</span> : null}
-                    {item.marginOfSafety != null ? <span>{formatFractionPercent(item.marginOfSafety)} below intrinsic floor</span> : null}
+                    {item.marginOfSafety > 0 ? <span>{formatFractionPercent(item.marginOfSafety)} below no-growth floor</span> : null}
                   </div>
                   {item.business ? <p className={styles.valuationBusiness}>{item.business}</p> : null}
                   <p>{item.thesis}</p>
