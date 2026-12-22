@@ -6,6 +6,14 @@
   background: #f7f8fa;
 }
 
+@media (min-width: 641px) {
+  .page {
+    /* Desktop gets much more horizontal room, so the list table can show
+       its columns side by side instead of feeling cramped. */
+    max-width: 1100px;
+  }
+}
+
 .header {
   display: flex;
   align-items: center;
@@ -494,26 +502,14 @@
 }
 
 .tableWrap {
-  max-height: 85vh;
-  overflow: auto;
+  /* No inner vertical scrollbar, on any screen size - the table just grows
+     to fit every row, and the page itself scrolls. Horizontal scroll stays,
+     as a fallback for when there isn't room for every column side by side. */
+  overflow-x: auto;
+  overflow-y: visible;
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   background: #fff;
-}
-
-@media (max-width: 640px) {
-  .tableWrap {
-    /* No inner scrollbar on mobile - let the table grow to fit every row
-       and have the page itself scroll instead. */
-    max-height: none;
-    overflow: visible;
-  }
-
-  /* Without its own scroll container, a sticky header would pin itself to
-     the top of the whole page instead of just the table - turn it off. */
-  .table th {
-    position: static;
-  }
 }
 
 .table {
@@ -531,9 +527,9 @@
 }
 
 .table th {
-  position: sticky;
-  top: 0;
-  z-index: 2;
+  /* No sticky header - there's no scroll container to stick within
+     anymore (the whole page scrolls instead). */
+  position: static;
   background: #fff;
   color: #6b7280;
   font-size: 0.72rem;
