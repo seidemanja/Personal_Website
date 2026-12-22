@@ -64,3 +64,43 @@ export function mergeArticles(resultsBySymbol, windowHours) {
     (a, b) => new Date(b.publishedAt) - new Date(a.publishedAt),
   );
 }
+
+// Yahoo's search treats a bare ticker like "AMP" or "A" as ordinary text, so it
+// returns loosely-matching stories about unrelated companies. Search by the
+// company's name (and "<ticker> stock"), then keep only articles that Yahoo
+// tags with this symbol or whose headline actually names the company.
+function distinctiveName(companyName) {
+  const cleaned = (companyName || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b(inc|corp|corporation|company|co|ltd|plc|holdings|group|the|class [a-c])\b\.?/gi, ' ')
+    .replace(/[.,]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const first = cleaned.split(' ')[0] || '';
+  return first.length >= 4 ? first : cleaned;
+}
+
+export async function searchSymbolNews(symbol, count, companyName, extraQueries = []) {
+  const queries = [`${symbol} stock`, ...extraQueries];
+  if (companyName) queries.push(companyName.replace(/\([^)]*\)/g, '').trim());
+  const nameNeedle = distinctiveName(companyName).toLowerCase();
+
+  const settled = await Promise.allSettled(queries.map((query) => searchNews(query, count + 6)));
+  const seen = new Set();
+  const relevant = [];
+  for (const outcome of settled) {
+    if (outcome.status !== 'fulfilled') continue;
+    for (const article of outcome.value) {
+      const key = article.uuid || article.link;
+      if (!key || seen.has(key)) continue;
+      const tagged = (article.relatedTickers || []).includes(symbol);
+      const named = nameNeedle.length >= 3 && (article.title || '').toLowerCase().includes(nameNeedle);
+      if (!tagged && !named) continue;
+      seen.add(key);
+      relevant.push(article);
+    }
+  }
+  return relevant
+    .sort((a, b) => new Date(b.publishedAt) - new Date(a.publishedAt))
+    .slice(0, count);
+}

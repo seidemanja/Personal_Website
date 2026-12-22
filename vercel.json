@@ -15,7 +15,7 @@
       "includeFiles": "server/knowledge/**"
     },
     "api/stocks-data.js": {
-      "maxDuration": 120
+      "maxDuration": 240
     }
   },
   "crons": [

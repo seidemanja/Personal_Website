@@ -1,6 +1,7 @@
 import { requireSession } from './_stocksAuth.js';
 import { marketTruthPosts } from './_truthMarket.js';
-import { searchNews, mergeArticles } from './_yahooNews.js';
+import { searchNews, searchSymbolNews, mergeArticles } from './_yahooNews.js';
+import { getSp500List } from './_sp500Universe.js';
 import { economicCalendar } from './_economicCalendar.js';
 import { fetchAiNewsArticles } from './_aiNewsFeeds.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
@@ -94,8 +95,23 @@ function parseBullets(text) {
     .filter(Boolean);
 }
 
+// News for one symbol. A plain stock ticker ("AMP", "A", "T") is searched by
+// company name too and filtered to articles actually about the company -
+// Yahoo's search treats a bare ticker as ordinary text and returns unrelated
+// stories. Indices and futures keep the plain search.
+async function searchStockNews(symbol, count, nameHint) {
+  if (!/^[A-Za-z0-9.-]{1,10}$/.test(symbol)) return { articles: await searchNews(symbol, count), windowHours: NEWS_WINDOW_HOURS };
+  let name = nameHint || '';
+  if (!name) {
+    const universe = await getSp500List().catch(() => []);
+    name = universe.find((entry) => entry.symbol === symbol.toUpperCase())?.name || '';
+  }
+  return { articles: await searchSymbolNews(symbol.toUpperCase(), count, name), windowHours: 24 * 7 };
+}
+
 async function buildTickerChanges(symbol, since) {
-  const articles = mergeArticles([{ symbol, articles: await searchNews(symbol, 20) }], NEWS_WINDOW_HOURS)
+  const found = await searchStockNews(symbol, 20);
+  const articles = mergeArticles([{ symbol, articles: found.articles }], found.windowHours)
     .filter(a => new Date(a.publishedAt).getTime() > since)
     .slice(0, 10);
   if (!articles.length) return [];
@@ -375,8 +391,9 @@ export default async function handler(request, response) {
   }
 
   try {
-    const articles = await searchNews(symbol, 8);
-    const filtered = mergeArticles([{ symbol: null, articles }], NEWS_WINDOW_HOURS);
+    const nameHint = typeof request.query.name === 'string' ? request.query.name.trim() : '';
+    const found = await searchStockNews(symbol, 10, nameHint);
+    const filtered = mergeArticles([{ symbol: null, articles: found.articles }], found.windowHours);
     return response.status(200).json({ articles: filtered });
   } catch (error) {
     return response.status(502).json({

@@ -4,12 +4,12 @@ import { kvGet, kvSet } from './_kv.js';
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey', 'ripHistorical'] });
 
 const FUNDAMENTALS_KEY = 'stocks:sp500:fundamentals:v1';
-const ROTATION_KEY = 'stocks:sp500:rotation:v1';
-// ~500 names / 75 per day keeps every name refreshed at least weekly, which
-// is plenty for fundamentals that don't meaningfully change day to day -
-// and keeps each cron run's Yahoo traffic modest enough to avoid rate limits.
-const BATCH_SIZE = 75;
-const CONCURRENCY = 6;
+// The full ~500-name universe refreshes every day (measured at ~25-30s with
+// this concurrency, comfortably inside the function's time budget). Each
+// fetch fails gracefully per-symbol (see fetchBatch) - if Yahoo ever does
+// throttle partway through, whichever symbols failed just keep their
+// previous day's cached numbers instead of breaking the run.
+const CONCURRENCY = 10;
 const FETCH_TIMEOUT_MS = 6000;
 
 async function fetchOne(symbol, sector, name) {
@@ -68,18 +68,12 @@ async function fetchBatch(entries) {
   return results;
 }
 
-// Fetches today's rotating slice of the universe, merges it into the
-// persistent per-symbol cache, and advances the rotation cursor.
-export async function refreshRotationBatch(universe) {
-  const rotation = (await kvGet(ROTATION_KEY).catch(() => null)) || { cursor: 0 };
-  const start = rotation.cursor % universe.length;
-
-  const batch = [];
-  for (let i = 0; i < BATCH_SIZE && i < universe.length; i++) {
-    batch.push(universe[(start + i) % universe.length]);
-  }
-
-  const fetched = await fetchBatch(batch);
+// Fetches fresh fundamentals for the whole universe and merges them into
+// the persistent per-symbol cache (a symbol whose fetch fails today just
+// keeps yesterday's cached entry, so a partial failure degrades gracefully
+// rather than blocking the run).
+export async function refreshAllFundamentals(universe) {
+  const fetched = await fetchBatch(universe);
 
   const existing = (await kvGet(FUNDAMENTALS_KEY).catch(() => null)) || {};
   for (const [symbol, data] of fetched) {
@@ -87,9 +81,8 @@ export async function refreshRotationBatch(universe) {
   }
 
   await kvSet(FUNDAMENTALS_KEY, existing);
-  await kvSet(ROTATION_KEY, { cursor: (start + BATCH_SIZE) % universe.length });
 
-  return { fundamentals: existing, refreshedCount: fetched.size, batchSize: batch.length };
+  return { fundamentals: existing, refreshedCount: fetched.size, batchSize: universe.length };
 }
 
 export async function getFundamentalsCache() {
@@ -104,4 +97,16 @@ export async function getTreasuryYield() {
   const quote = await yahooFinance.quote('^TNX', {}, { validateResult: false });
   const value = quote?.regularMarketPrice;
   return typeof value === 'number' && Number.isFinite(value) ? value / 100 : null;
+}
+
+// Short factual description of what the company does (from Yahoo's profile),
+// fetched only for the handful of candidates that reach the judgment stage.
+export async function getBusinessProfile(symbol) {
+  const q = await yahooFinance.quoteSummary(symbol, { modules: ['assetProfile'] }, { validateResult: false });
+  const profile = q?.assetProfile;
+  if (!profile) return null;
+  return {
+    industry: profile.industry || null,
+    summary: (profile.longBusinessSummary || '').slice(0, 1200) || null,
+  };
 }

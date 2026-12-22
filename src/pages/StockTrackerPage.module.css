@@ -734,3 +734,85 @@ tbody .stickyCol {
   border-color: #1d4ed8;
   color: #fff;
 }
+
+.valuationStatus {
+  margin: 8px 0 4px;
+}
+
+.valuationStatus p {
+  margin: 4px 0;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.statusError,
+.statusWarn {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid;
+}
+
+.statusError {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.statusWarn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.valuationBusiness {
+  color: #6b7280;
+  font-size: 0.85rem;
+  margin-bottom: 6px;
+}
+
+.valuationMore {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #4338ca;
+}
+
+.valuationDetail {
+  margin: 14px 0;
+  padding: 12px 14px;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.valuationDetail p {
+  margin: 4px 0 8px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: #374151;
+}
+
+.valuationDetailHeading {
+  margin: 10px 0 2px;
+  font-size: 0.85rem;
+  color: #111827;
+}
+
+.bullBox,
+.bearBox {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border-left: 4px solid;
+}
+
+.bullBox {
+  background: #f0fdf4;
+  border-left-color: #16a34a;
+}
+
+.bearBox {
+  background: #fef2f2;
+  border-left-color: #dc2626;
+}

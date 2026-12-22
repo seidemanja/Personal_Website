@@ -504,7 +504,127 @@ function HistoricalChart({ points }) {
   );
 }
 
-function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
+function formatAge(timestamp) {
+  const hours = (Date.now() - timestamp) / 3600000;
+  if (hours < 1) return 'less than an hour ago';
+  if (hours < 48) return `${Math.round(hours)} hours ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
+// Everything that could mean the Valuations tab is quietly out of date or
+// degraded - surfaced on the tab itself so a failing daily run can't hide
+// behind yesterday's results.
+function getValuationWarnings(valuations) {
+  if (!valuations) return [];
+  const warnings = [];
+  if (valuations.loadError) {
+    warnings.push({ level: 'error', text: 'Could not load the valuation results from the server.' });
+    return warnings;
+  }
+  const { generatedAt, lastAttemptAt, lastAttemptError } = valuations;
+  if (lastAttemptError) {
+    warnings.push({
+      level: 'error',
+      text: `The latest scan${lastAttemptAt ? ` (${formatAge(lastAttemptAt)})` : ''} FAILED: ${lastAttemptError}. ${generatedAt ? `Showing the last good results from ${formatAge(generatedAt)}.` : ''}`,
+    });
+  } else if (generatedAt && Date.now() - generatedAt > 36 * 3600000) {
+    warnings.push({
+      level: 'error',
+      text: `These results are ${formatAge(generatedAt)} old - the daily scan should refresh them every day, so it may not be running.${lastAttemptAt ? ` Last attempt: ${formatAge(lastAttemptAt)}.` : ' No scan attempt has been recorded.'}`,
+    });
+  }
+  if (generatedAt && valuations.universeSize && valuations.refreshedCount != null) {
+    const share = valuations.refreshedCount / valuations.universeSize;
+    if (share < 0.9) {
+      warnings.push({
+        level: 'warn',
+        text: `Only ${valuations.refreshedCount} of ${valuations.universeSize} companies refreshed in the latest scan (the rest are using older numbers) - the data source may be throttling.`,
+      });
+    }
+  }
+  if (valuations.judgmentFailedCount > 0) {
+    warnings.push({
+      level: 'warn',
+      text: `${valuations.judgmentFailedCount} candidate${valuations.judgmentFailedCount === 1 ? '' : 's'} could not be analyzed in the latest scan (AI step failed) and may be missing or showing an older verdict.`,
+    });
+  }
+  return warnings;
+}
+
+function ValuationStatus({ valuations, warnings }) {
+  if (!valuations) return null;
+  return (
+    <div className={styles.valuationStatus}>
+      {warnings.map((warning, index) => (
+        <p key={index} className={warning.level === 'error' ? styles.statusError : styles.statusWarn}>
+          {warning.text}
+        </p>
+      ))}
+      {valuations.generatedAt ? (
+        <p className={styles.muted}>
+          Last successful scan {formatAge(valuations.generatedAt)} ({new Date(valuations.generatedAt).toLocaleString()}).
+          {' '}Screened {valuations.coveredCount ?? '?'} of {valuations.universeSize ?? '?'} S&amp;P 500 companies
+          {valuations.refreshedCount != null ? ` (${valuations.refreshedCount} refreshed that run)` : ''}
+          {valuations.treasuryYield != null ? `, against a ${(valuations.treasuryYield * 100).toFixed(2)}% 10-year Treasury yield` : ''}.
+          {valuations.shortlistedCount != null
+            ? ` ${valuations.shortlistedCount} passed the first screen${valuations.historyRejectedCount ? `, ${valuations.historyRejectedCount} then failed the ten-year-record test` : ''}.`
+            : ''}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function ValuationDetail({ info }) {
+  const isOpportunity = info.kind === 'opportunity';
+  return (
+    <div className={styles.valuationDetail}>
+      <span className={styles.statLabel}>
+        {isOpportunity ? 'Buffett & Munger view: opportunity' : 'Buffett & Munger view: overvalued'}
+      </span>
+      {isOpportunity && info.business ? (
+        <>
+          <h4 className={styles.valuationDetailHeading}>What the company does</h4>
+          <p>{info.business}</p>
+        </>
+      ) : null}
+      {isOpportunity && info.moat ? (
+        <>
+          <h4 className={styles.valuationDetailHeading}>Competitive moat</h4>
+          <p>{info.moat}</p>
+        </>
+      ) : null}
+      <h4 className={styles.valuationDetailHeading}>Verdict</h4>
+      <p>{info.thesis}</p>
+      {isOpportunity && info.bull ? (
+        <div className={styles.bullBox}>
+          <h4 className={styles.valuationDetailHeading}>Bull case - why it could do well</h4>
+          <p>{info.bull}</p>
+        </div>
+      ) : null}
+      {isOpportunity && info.bear ? (
+        <div className={styles.bearBox}>
+          <h4 className={styles.valuationDetailHeading}>Bear case - reasons not to buy</h4>
+          <p>{info.bear}</p>
+        </div>
+      ) : null}
+      {isOpportunity ? (
+        <p className={styles.muted}>
+          {info.profitableYears != null && info.historyYears
+            ? `Profitable in ${info.profitableYears} of the last ${info.historyYears} years`
+            : 'Ten-year record unavailable'}
+          {info.medianRoe != null ? ` · median ROE ${formatFractionPercent(info.medianRoe)}` : ''}
+          {info.marginOfSafety != null ? ` · ${formatFractionPercent(info.marginOfSafety)} below a no-growth intrinsic floor` : ''}
+          {info.analyzedAt ? ` · analyzed ${formatAge(info.analyzedAt)}` : ''}
+        </p>
+      ) : info.analyzedAt ? (
+        <p className={styles.muted}>Analyzed {formatAge(info.analyzedAt)}</p>
+      ) : null}
+    </div>
+  );
+}
+
+function DetailPanel({ symbol, lists, valuationInfo, onSaveToggle, onNewList, onClose }) {
   const [quote, setQuote] = useState(null);
   const [quoteError, setQuoteError] = useState('');
   const [loadingQuote, setLoadingQuote] = useState(true);
@@ -556,7 +676,7 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
         if (!cancelled) setChartPoints([]);
       });
 
-    callStocksApi(`/api/stocks-news?symbol=${encodeURIComponent(symbol)}`)
+    callStocksApi(`/api/stocks-news?symbol=${encodeURIComponent(symbol)}${valuationInfo?.name ? `&name=${encodeURIComponent(valuationInfo.name)}` : ''}`)
       .then((body) => {
         if (!cancelled) setNewsArticles(body?.articles || []);
       })
@@ -712,6 +832,8 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
               : <HistoricalChart points={historyPoints} />}
 
 
+            {valuationInfo ? <ValuationDetail info={valuationInfo} /> : null}
+
             <div className={styles.newsSection}>
               <span className={styles.statLabel}>What changed?</span>
               {newsFailed ? <p className={styles.muted}>Visit comparison unavailable while news is offline.</p>
@@ -730,12 +852,12 @@ function DetailPanel({ symbol, lists, onSaveToggle, onNewList, onClose }) {
                   {!(visitSummary.priceChange !== null && Math.abs(visitSummary.priceChange) >= 0.5) &&
                     !visitSummary.earningsChanged && !visitSummary.newArticles.length
                     ? <p className={styles.muted}>No notable changes found.</p> : null}
-                  <p className={styles.muted}>Headlines cover the latest 36 hours.</p>
+                  <p className={styles.muted}>Headlines cover recent days.</p>
                 </>}
             </div>
 
             <div className={styles.newsSection}>
-              <span className={styles.statLabel}>Latest News (last 36h)</span>
+              <span className={styles.statLabel}>Latest News</span>
               <NewsFeed articles={newsArticles} emptyText="No recent news found." />
             </div>
 
@@ -1614,7 +1736,7 @@ export default function StockTrackerPage() {
         if (!cancelled) setValuations(body);
       })
       .catch(() => {
-        if (!cancelled) setValuations({ opportunities: [], overvalued: [], generatedAt: null });
+        if (!cancelled) setValuations({ opportunities: [], overvalued: [], generatedAt: null, loadError: true });
       });
     return () => {
       cancelled = true;
@@ -1635,6 +1757,15 @@ export default function StockTrackerPage() {
       }),
     [watchedSymbols],
   );
+
+  const valuationLookup = useMemo(() => {
+    const lookup = {};
+    (valuations?.overvalued || []).forEach((item) => { lookup[item.symbol] = { ...item, kind: 'overvalued' }; });
+    (valuations?.opportunities || []).forEach((item) => { lookup[item.symbol] = { ...item, kind: 'opportunity' }; });
+    return lookup;
+  }, [valuations]);
+
+  const valuationWarnings = useMemo(() => getValuationWarnings(valuations), [valuations]);
 
   const sortedOpportunities = useMemo(
     () => sortByWatched(valuations?.opportunities),
@@ -2011,11 +2142,10 @@ export default function StockTrackerPage() {
             way Warren Buffett and Charlie Munger would judge them: a real
             moat, consistent quality, and an actual margin of safety in the
             price - not just a statistically low P/E. Nothing middle-of-the-road
-            is shown.
-            {valuations?.generatedAt ? (
-              <> Last updated {new Date(valuations.generatedAt).toLocaleString()}.</>
-            ) : null}
+            is shown. Click any stock for what the company does and its
+            bull and bear case.
           </p>
+          <ValuationStatus valuations={valuations} warnings={valuationWarnings} />
           {valuations === null ? (
             <p className={styles.muted}>Loading…</p>
           ) : valuations.generatedAt == null ? (
@@ -2042,8 +2172,11 @@ export default function StockTrackerPage() {
                   <div className={styles.valuationCardStats}>
                     {item.trailingPE != null ? <span>P/E {item.trailingPE.toFixed(1)}</span> : null}
                     {item.roe != null ? <span>ROE {formatFractionPercent(item.roe)}</span> : null}
+                    {item.marginOfSafety != null ? <span>{formatFractionPercent(item.marginOfSafety)} below intrinsic floor</span> : null}
                   </div>
+                  {item.business ? <p className={styles.valuationBusiness}>{item.business}</p> : null}
                   <p>{item.thesis}</p>
+                  <span className={styles.valuationMore}>View bull &amp; bear case →</span>
                 </button>
               ))}
             </div>
@@ -2097,7 +2230,7 @@ export default function StockTrackerPage() {
       ) : null}
 
       {focusedSymbol ? (
-        <DetailPanel key={focusedSymbol} symbol={focusedSymbol} {...wrappedDetailProps} />
+        <DetailPanel key={focusedSymbol} symbol={focusedSymbol} valuationInfo={valuationLookup[focusedSymbol] || null} {...wrappedDetailProps} />
       ) : null}
     </div>
   );

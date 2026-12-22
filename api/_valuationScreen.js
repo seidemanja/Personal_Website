@@ -1,15 +1,26 @@
 import { kvGet, kvSet } from './_kv.js';
 import { getSp500List } from './_sp500Universe.js';
-import { refreshRotationBatch, getFundamentalsCache, getTreasuryYield } from './_sp500Fundamentals.js';
-import { searchNews } from './_yahooNews.js';
-import { getLatestEarningsRelease } from './_secFilings.js';
+import {
+  refreshAllFundamentals,
+  getFundamentalsCache,
+  getTreasuryYield,
+  getBusinessProfile,
+} from './_sp500Fundamentals.js';
+import { searchSymbolNews } from './_yahooNews.js';
+import { getLatestEarningsRelease, getFinancialHistory } from './_secFilings.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
 
 const VALUATIONS_KEY = 'stocks:sp500:valuations:v1';
+const VERDICTS_KEY = 'stocks:sp500:verdicts:v1';
 const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
 const OPPORTUNITY_SHORTLIST = 30;
 const OVERVALUED_SHORTLIST = 20;
-const JUDGE_BATCH_SIZE = 8;
+const OPPORTUNITY_BATCH_SIZE = 4;
+const OVERVALUED_BATCH_SIZE = 8;
+// Bump when the judging instructions change materially, so cached verdicts
+// made under the old instructions aren't reused.
+const PROMPT_VERSION = 2;
+const VERDICT_MAX_AGE_MS = 7 * 24 * 3600000;
 
 // Leverage means something different for banks/insurers (it's their raw
 // material, not a risk sign the way it is for an industrial or retailer), so
@@ -19,13 +30,27 @@ function isFinancial(sector) {
   return sector === 'Financials';
 }
 
+// A company with two share classes (Alphabet's GOOGL and GOOG) is one
+// business - show it once, under the larger/more liquid line.
+function dedupeShareClasses(items) {
+  const byCompany = new Map();
+  for (const item of items) {
+    const key = (item.name || item.symbol).replace(/\s*\(Class [A-Z]\)\s*$/i, '').trim().toLowerCase();
+    const existing = byCompany.get(key);
+    if (!existing || (item.marketCap || 0) > (existing.marketCap || 0)) byCompany.set(key, item);
+  }
+  return items.filter((item) => [...byCompany.values()].includes(item));
+}
+
 // Stage 1: judge every S&P 500 name against fixed bars, not against each
 // other. Quality bars are timeless business-economics thresholds (a good
 // business doesn't stop being one because the market got expensive).
 // Cheapness bars float with the prevailing risk-free rate, the same
 // "stocks as equity bonds" framework Buffett has described for decades -
 // so what counts as cheap adjusts with the rate environment instead of
-// being anchored to any one era's "normal" P/E.
+// being anchored to any one era's "normal" P/E. Wall Street analysts'
+// price targets are deliberately NOT a pass path: Buffett never leaned on
+// them, and they track sentiment more than value. (Shown for context only.)
 function screenUniverse(fundamentalsMap, treasuryYield) {
   const all = Object.values(fundamentalsMap).filter((f) => f && f.marketCap && f.price);
 
@@ -34,8 +59,8 @@ function screenUniverse(fundamentalsMap, treasuryYield) {
     const upside = f.targetMeanPrice && f.price ? (f.targetMeanPrice - f.price) / f.price : null;
     const pe = f.trailingPE > 0 ? f.trailingPE : null;
     const earningsYield = pe ? 1 / pe : null;
-    const earningsYieldSpread = earningsYield != null && treasuryYield != null ? earningsYield - treasuryYield : null;
-    const fcfYieldSpread = fcfYield != null && treasuryYield != null ? fcfYield - treasuryYield : null;
+    const earningsYieldSpread = earningsYield != null ? earningsYield - treasuryYield : null;
+    const fcfYieldSpread = fcfYield != null ? fcfYield - treasuryYield : null;
 
     const financial = isFinancial(f.sector);
     const roeOk = f.roe != null && f.roe >= 0.15;
@@ -45,8 +70,7 @@ function screenUniverse(fundamentalsMap, treasuryYield) {
 
     const valuePass =
       (earningsYieldSpread != null && earningsYieldSpread >= 0.03) ||
-      (fcfYieldSpread != null && fcfYieldSpread >= 0.01) ||
-      (upside != null && upside >= 0.15);
+      (fcfYieldSpread != null && fcfYieldSpread >= 0.01);
 
     const overvaluedPass =
       ((earningsYieldSpread != null && earningsYieldSpread <= -0.02) || (pe != null && pe >= 50)) &&
@@ -56,6 +80,7 @@ function screenUniverse(fundamentalsMap, treasuryYield) {
     return {
       ...f,
       fcfYield,
+      fcfYieldSpread,
       upside,
       earningsYield,
       earningsYieldSpread,
@@ -67,15 +92,17 @@ function screenUniverse(fundamentalsMap, treasuryYield) {
 }
 
 function buildShortlists(screened) {
-  const opportunities = screened
-    .filter((s) => s.opportunityPass)
-    .sort((a, b) => (b.upside ?? 0) - (a.upside ?? 0))
-    .slice(0, OPPORTUNITY_SHORTLIST);
+  const opportunities = dedupeShareClasses(
+    screened
+      .filter((s) => s.opportunityPass)
+      .sort((a, b) => (b.fcfYieldSpread ?? -1) - (a.fcfYieldSpread ?? -1)),
+  ).slice(0, OPPORTUNITY_SHORTLIST);
 
-  const overvalued = screened
-    .filter((s) => s.overvaluedPass)
-    .sort((a, b) => (a.earningsYieldSpread ?? 0) - (b.earningsYieldSpread ?? 0))
-    .slice(0, OVERVALUED_SHORTLIST);
+  const overvalued = dedupeShareClasses(
+    screened
+      .filter((s) => s.overvaluedPass)
+      .sort((a, b) => (a.earningsYieldSpread ?? 0) - (b.earningsYieldSpread ?? 0)),
+  ).slice(0, OVERVALUED_SHORTLIST);
 
   return { opportunities, overvalued };
 }
@@ -86,31 +113,113 @@ function chunk(array, size) {
   return out;
 }
 
-// Fetches both general recent news and news specifically about the latest
-// earnings report for each symbol - a headline P/E or ROE can look better
-// (or worse) than the core business really is because of a one-time item
-// (an asset sale, a legal settlement, a mark-to-market gain on an equity
-// stake, etc.), and that's usually only visible in earnings-report coverage,
-// not in the fundamentals numbers themselves.
-async function fetchNewsForSymbols(symbols) {
-  const settled = await Promise.allSettled(
-    symbols.flatMap((s) => [searchNews(s, 4), searchNews(`${s} earnings report`, 4)]),
+// Runs `task` over `items` with a small worker pool and never throws -
+// a failed item just maps to null.
+async function mapPool(items, concurrency, task) {
+  const results = new Map();
+  let index = 0;
+  async function worker() {
+    while (index < items.length) {
+      const item = items[index++];
+      try {
+        results.set(item.symbol, await task(item));
+      } catch {
+        results.set(item.symbol, null);
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  return results;
+}
+
+// Stage 1.5: Buffett and Munger never judged a business on one trailing
+// snapshot. Pull the company's own 10-year record from the SEC and apply the
+// consistency and margin-of-safety tests Stage 1's snapshot can't.
+//
+// Intrinsic-value floor: what the business's normalized (median of the last
+// five years) owner earnings - operating cash flow minus capex; net income
+// for financials - are worth with NO credit for any growth, capitalized at
+// the current risk-free rate (never lower than 4%). It is deliberately a
+// floor, not a forecast; Buffett and Munger don't forecast rates or growth.
+function assessHistory(c, history, treasuryYield) {
+  if (!history) return { available: false };
+
+  // SEC tagging occasionally mixes parent-only and consolidated figures or
+  // covers a restructured entity - if the latest annual net income is wildly
+  // off from what Yahoo's trailing numbers imply, don't trust the history.
+  const yahooNetIncome = c.trailingPE > 0 && c.marketCap ? c.marketCap / c.trailingPE : null;
+  const ratio = yahooNetIncome && history.latestNetIncome ? history.latestNetIncome / yahooNetIncome : null;
+  if (ratio != null && (ratio < 1 / 3 || ratio > 3)) return { available: false, unreliable: true };
+
+  const financial = isFinancial(c.sector);
+  const normalized = financial
+    ? history.normalizedNetIncome
+    : (history.normalizedOwnerEarnings ?? history.normalizedNetIncome);
+  const discountRate = Math.max(treasuryYield, 0.04);
+  const intrinsicFloor = normalized > 0 ? normalized / discountRate : null;
+  const marginOfSafety = intrinsicFloor ? 1 - c.marketCap / intrinsicFloor : null;
+
+  const reasons = [];
+  if (history.yearCount >= 5 && history.profitableYears < history.yearCount - 1) {
+    reasons.push(`only ${history.profitableYears} of ${history.yearCount} years profitable`);
+  }
+  if (history.medianRoe != null && history.medianRoe < 0.12) {
+    reasons.push(`median ROE ${(history.medianRoe * 100).toFixed(0)}% over the record`);
+  }
+  if (!(normalized > 0)) reasons.push('no positive normalized earnings');
+  else if (marginOfSafety != null && marginOfSafety < 0.25) {
+    reasons.push(
+      marginOfSafety >= 0
+        ? `price is only ${(marginOfSafety * 100).toFixed(0)}% below a no-growth intrinsic floor`
+        : `price is ${(-marginOfSafety * 100).toFixed(0)}% above a no-growth intrinsic floor`,
+    );
+  }
+
+  return { available: true, history, normalized, intrinsicFloor, marginOfSafety, passes: reasons.length === 0, reasons };
+}
+
+function formatPct(value) {
+  return value == null ? 'n/a' : `${(value * 100).toFixed(1)}%`;
+}
+
+function formatMoney(value) {
+  if (value == null) return 'n/a';
+  const abs = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(0)}M`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+function describeHistory(c, assessment) {
+  if (!assessment?.available) {
+    return assessment?.unreliable
+      ? 'Ten-year SEC record: found but inconsistent with current data, so not relied on.'
+      : 'Ten-year SEC record: not available for this company.';
+  }
+  const h = assessment.history;
+  const series = h.series
+    .map((y) => `${y.year}: NI ${formatMoney(y.ni)}, ROE ${formatPct(y.roe)}, op margin ${formatPct(y.om)}, owner earnings ${formatMoney(y.oe)}`)
+    .join(' | ');
+  return [
+    `Ten-year SEC record (${h.firstYear}-${h.lastYear}): profitable ${h.profitableYears} of ${h.yearCount} years; median ROE ${formatPct(h.medianRoe)} (lowest ${formatPct(h.minRoe)}); operating margin ranged ${formatPct(h.minOperatingMargin)} to ${formatPct(h.maxOperatingMargin)}; diluted share count change over five years ${formatPct(h.shareChangeFiveYear)}.`,
+    `Year by year - ${series}`,
+    `Normalized earnings power (median of last five years) ${formatMoney(assessment.normalized)}; no-growth intrinsic floor at the current risk-free rate ${formatMoney(assessment.intrinsicFloor)} versus a market cap of ${formatMoney(c.marketCap)}.`,
+  ].join('\n  ');
+}
+
+// Recent coverage of each candidate: general stock news plus coverage of its
+// latest earnings report, restricted to articles that are actually about this
+// company (a bare ticker like "AMP" or "A" otherwise pulls in unrelated
+// stories). A headline P/E or ROE can look better or worse than the core
+// business really is because of a one-time item, and that usually shows up in
+// earnings coverage before it shows up in the numbers.
+async function fetchNewsForSymbols(candidates) {
+  const results = await mapPool(candidates, 6, (c) =>
+    searchSymbolNews(c.symbol, 6, c.name, [`${c.name.replace(/\s*\([^)]*\)/g, '')} earnings report`]),
   );
-
   const map = {};
-  symbols.forEach((symbol, i) => {
-    const general = settled[i * 2].status === 'fulfilled' ? settled[i * 2].value : [];
-    const earnings = settled[i * 2 + 1].status === 'fulfilled' ? settled[i * 2 + 1].value : [];
-
-    const seen = new Set();
-    const merged = [...earnings, ...general].filter((article) => {
-      if (seen.has(article.link)) return false;
-      seen.add(article.link);
-      return true;
-    });
-
-    map[symbol] = merged.slice(0, 5);
-  });
+  for (const c of candidates) map[c.symbol] = results.get(c.symbol) || [];
   return map;
 }
 
@@ -120,51 +229,68 @@ async function fetchNewsForSymbols(symbols) {
 // exactly where a one-time item or a GAAP-vs-adjusted distinction actually
 // gets explained. Falls back to null (news alone) on any failure - a missing
 // filing shouldn't block judging the candidate.
-// SEC's fair-use policy asks for no more than ~10 requests/second - each
-// candidate needs 2 SEC requests, so a small worker pool (not one burst of
-// ~50-100 simultaneous requests) keeps this comfortably within that.
+// SEC's fair-use policy asks for no more than ~10 requests/second, so a small
+// worker pool (not one burst of simultaneous requests) keeps this within that.
 const SEC_CONCURRENCY = 4;
 
-async function fetchEarningsReleases(symbols) {
+async function fetchEarningsReleases(candidates) {
+  const results = await mapPool(candidates, SEC_CONCURRENCY, (c) => getLatestEarningsRelease(c.symbol));
   const map = {};
-  let index = 0;
-
-  async function worker() {
-    while (index < symbols.length) {
-      const symbol = symbols[index++];
-      try {
-        map[symbol] = await getLatestEarningsRelease(symbol);
-      } catch {
-        map[symbol] = null;
-      }
-    }
-  }
-
-  await Promise.all(Array.from({ length: SEC_CONCURRENCY }, worker));
+  for (const c of candidates) map[c.symbol] = results.get(c.symbol) || null;
   return map;
 }
 
-function formatPct(value) {
-  return value == null ? 'n/a' : `${(value * 100).toFixed(1)}%`;
-}
-
-function describeCandidate(c, newsMap, earningsMap) {
+function describeCandidate(c, context) {
+  const { newsMap, earningsMap, assessments, profiles } = context;
   const news = (newsMap[c.symbol] || []).map((a) => `"${a.title}"`).join('; ') || 'none found';
   const release = earningsMap?.[c.symbol];
-  return [
-    `${c.symbol} (${c.name}, ${c.sector || 'Unknown sector'})`,
-    `Price $${c.price?.toFixed(2)}, analyst target $${c.targetMeanPrice?.toFixed(2) ?? 'n/a'} (${formatPct(c.upside)} implied upside)`,
+  const profile = profiles?.[c.symbol];
+  const lines = [
+    `${c.symbol} (${c.name}, ${c.sector || 'Unknown sector'}${profile?.industry ? `, ${profile.industry}` : ''})`,
+  ];
+  if (profile?.summary) lines.push(`What the company does (its own profile): ${profile.summary}`);
+  lines.push(
+    `Price $${c.price?.toFixed(2)}; Wall Street's average target is $${c.targetMeanPrice?.toFixed(2) ?? 'n/a'} (context only - not a valuation anchor)`,
     `Trailing P/E ${c.trailingPE?.toFixed(1) ?? 'n/a'} (earnings yield ${formatPct(c.earningsYield)}, ${formatPct(c.earningsYieldSpread)} vs. the 10-year Treasury), forward P/E ${c.forwardPE?.toFixed(1) ?? 'n/a'}, P/B ${c.priceToBook?.toFixed(1) ?? 'n/a'}`,
     `ROE ${formatPct(c.roe)}, operating margin ${formatPct(c.operatingMargin)}, debt/equity ${c.debtToEquity?.toFixed(0) ?? 'n/a'}`,
     `Revenue growth ${formatPct(c.revenueGrowth)}, earnings growth ${formatPct(c.earningsGrowth)}, FCF yield ${formatPct(c.fcfYield)}`,
+  );
+  if (assessments) lines.push(describeHistory(c, assessments[c.symbol]));
+  lines.push(
     `Recent headlines: ${news}`,
     release
       ? `Company's own latest earnings release (filed ${release.filedDate}): ${release.excerpt}`
       : `Company's own latest earnings release: not found.`,
-  ].join('\n  ');
+  );
+  return lines.join('\n  ');
 }
 
-const JUDGE_SCHEMA = {
+const OPPORTUNITY_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdicts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          symbol: { type: 'string' },
+          keep: { type: 'boolean' },
+          thesis: { type: 'string' },
+          business: { type: 'string' },
+          moat: { type: 'string' },
+          bull: { type: 'string' },
+          bear: { type: 'string' },
+        },
+        required: ['symbol', 'keep', 'thesis', 'business', 'moat', 'bull', 'bear'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['verdicts'],
+  additionalProperties: false,
+};
+
+const OVERVALUED_SCHEMA = {
   type: 'object',
   properties: {
     verdicts: {
@@ -185,25 +311,35 @@ const JUDGE_SCHEMA = {
   additionalProperties: false,
 };
 
-async function judgeBatch(candidates, newsMap, earningsMap, mode) {
-  const candidateBlock = candidates.map((c) => describeCandidate(c, newsMap, earningsMap)).join('\n\n');
+const OPPORTUNITY_INSTRUCTIONS = `You are acting as a disciplined, skeptical Warren Buffett and Charlie Munger, deciding whether each candidate below is something they would genuinely buy today with real money and hold for ten years or more. Their actual process, which you must follow:
 
-  const instructions =
-    mode === 'opportunity'
-      ? `You are evaluating stocks the way Warren Buffett and Charlie Munger would: a durable economic moat (pricing power, brand, switching costs, scale), consistently high and stable return on equity, a conservative balance sheet (low debt), predictable (not just high) earnings growth, and - critically - a real margin of safety between the current price and what the business is actually worth, not just a statistically low P/E. "A wonderful company at a fair price beats a fair company at a wonderful price."
+1. Circle of competence. Is this a business a thoughtful person can understand and reason about for a decade (what it sells, why customers keep coming back, how it earns money)? They avoided what they could not understand, and businesses subject to rapid technological change that makes the future impossible to predict. If the durability of the economics is not knowable, reject it.
+2. A durable moat, shown by evidence and not asserted: pricing power, brand, switching costs, scale or cost advantage, network effects. The ten-year record below is the evidence - consistent high returns on equity and steady margins through different economic conditions. A business whose margins or returns swing wildly is cyclical or commodity-like and its good years are not its earning power; they distrusted the earnings of cyclical and commodity businesses at their peak.
+3. Honest, predictable earnings that are not flattered by one-time items. Check the company's own latest earnings release and the headlines for GAAP-versus-adjusted differences, asset-sale gains, legal settlements, acquisition accounting, or mark-to-market gains on equity stakes the company holds in other businesses (Buffett routinely tells Berkshire's owners to look through exactly this kind of noise). Judge the business on its real operating economics and say so when headline numbers are distorted.
+4. Able and shareholder-oriented management: capital allocated sensibly, share count shrinking through buybacks at sensible prices rather than growing through dilution, debt modest relative to earnings, no heavy reliance on acquisitions to hide a weak core.
+5. A real margin of safety: a price meaningfully below what the business is actually worth. The figures provided give a no-growth intrinsic floor built from normalized owner earnings at the current risk-free rate; treat that as a floor and not a target. Wall Street's price target is not evidence of value. They do not forecast interest rates, the economy, or the market, so never reason from a prediction of those - and a cheap price alone, without a great business behind it, was never enough ("a wonderful company at a fair price beats a fair company at a wonderful price").
 
-Before trusting the fundamentals below at face value, use the company's own latest earnings release (its actual words - the most reliable source for this) and the recent headlines to check whether reported earnings, margins, or growth are distorted by something that isn't the core operating business - a one-time gain or loss, an asset sale, a legal settlement, an acquisition's accounting effects, or a mark-to-market swing on an equity stake the company holds in another business. Buffett has repeatedly told his own shareholders to look past exactly this kind of GAAP noise in Berkshire's own reported earnings - the earnings release itself will often explicitly separate GAAP from adjusted/operating figures, which is exactly the distinction to look for. If a headline P/E or ROE looks better (or worse) than the underlying business really is for this reason, judge the business on what you can tell about its real operating economics instead, and say so in the thesis.
+Hold this to their real bar. They passed on the overwhelming majority of businesses they looked at and went years at a time holding cash because nothing met the bar. Keeping none of these candidates, or only one or two, is completely fine and expected; never keep something just to have something to show. Set keep to false for anything merely good, merely cheap-looking, outside the circle of competence, or with real doubt attached to the moat, the earnings quality, or the price.
 
-For each candidate below, decide if it is a genuine opportunity Buffett or Munger would actually act on right now, considering both the fundamentals and the recent headlines (which may reveal risks or catalysts the numbers alone don't show). Hold this to their real bar, not a lenient one: they passed on the overwhelming majority of businesses they ever looked at, and have gone years at a time holding cash rather than buying anything, specifically because nothing cleared their bar. It is completely fine, and expected, for you to keep none of these candidates, or only one or two, if that's genuinely what the evidence supports - do not keep something just to have something to show. Keep it only if the moat is real and durable (not just decent margins for now), the quality is genuinely high and consistent (not merely passing a minimum threshold), and the discount to what the business is actually worth is real and substantial - not a technicality. Set keep to false for anything that is merely good, merely cheap-looking, or has any real doubt attached to the moat or the price.
+For every candidate (kept or not) fill in:
+- business: one short paragraph (2-4 sentences) in plain language on what the company actually does and how it makes money, based on the profile provided.
+- moat: one sentence naming the specific source of the competitive advantage, or saying there isn't a durable one.
+- thesis: 2-4 sentences giving the verdict - why it is or is not a Buffett/Munger buy at this price, including any distortion you found in the reported numbers.
+- bull: the best honest case for owning it - 3 to 5 sentences on why it could do well and the reasons to buy, grounded in the figures and news given.
+- bear: the best honest case against it - 3 to 5 sentences on what could go wrong and the reasons not to buy: the real risks to the moat, to earnings durability, to the balance sheet, or to the price. Do not soften it; it should be what a skeptical partner would say.
+Base everything on the data provided; do not invent facts, figures, or events.`;
 
-For items you keep, write a 2-4 sentence thesis: what the moat/quality case is, why the price looks attractively below the business's worth, and any risk worth flagging from the recent news. For items you reject, you can still set a brief thesis explaining why, or leave it short.`
-      : `You are evaluating stocks the way Warren Buffett and Charlie Munger would, specifically looking for ones that currently look overvalued - priced for perfection, or priced well above what the business's actual quality and growth can justify, considering recent headlines as well as the fundamentals.
+const OVERVALUED_INSTRUCTIONS = `You are evaluating stocks the way Warren Buffett and Charlie Munger would, specifically looking for ones that currently look overvalued - priced for perfection, or priced well above what the business's actual quality and growth can justify, considering recent headlines as well as the fundamentals.
 
 Before trusting the fundamentals below at face value, use the company's own latest earnings release and the recent headlines to check whether reported earnings, margins, or growth are flattered by something that isn't the core operating business - a one-time gain, an asset sale, or a mark-to-market swing on an investment the company holds. A stock that looks expensive even on numbers that are themselves inflated by a one-time item is more overvalued than the headline multiple already suggests, not less - note this in the thesis if it applies.
 
 For each candidate below, decide if it genuinely looks overvalued enough to be worth flagging (not just "a bit pricey" - genuinely stretched). Set keep to false if it's merely fairly valued or only mildly rich.
 
 For items you keep, write a 2-4 sentence thesis: why the valuation looks stretched relative to the underlying business, and what would have to be true for the current price to make sense. For items you reject, a brief thesis is fine.`;
+
+async function judgeBatch(candidates, context, mode) {
+  const candidateBlock = candidates.map((c) => describeCandidate(c, context)).join('\n\n');
+  const isOpportunity = mode === 'opportunity';
 
   const response = await fetch(OPENAI_RESPONSES_URL, {
     method: 'POST',
@@ -212,14 +348,23 @@ For items you keep, write a 2-4 sentence thesis: why the valuation looks stretch
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: resolveModel('fast').model,
-      instructions,
+      // The opportunity call is the decision that matters most, so it uses the
+      // stronger model; the overvalued flag is a simpler call.
+      model: resolveModel(isOpportunity ? 'primary' : 'fast').model,
+      instructions: isOpportunity ? OPPORTUNITY_INSTRUCTIONS : OVERVALUED_INSTRUCTIONS,
       input: candidateBlock,
       stream: false,
-      max_output_tokens: 2000,
-      text: { format: { type: 'json_schema', name: 'valuation_verdicts', strict: true, schema: JUDGE_SCHEMA } },
+      max_output_tokens: isOpportunity ? 7000 : 2500,
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'valuation_verdicts',
+          strict: true,
+          schema: isOpportunity ? OPPORTUNITY_SCHEMA : OVERVALUED_SCHEMA,
+        },
+      },
     }),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(isOpportunity ? 150000 : 45000),
   });
 
   if (!response.ok) {
@@ -235,23 +380,75 @@ For items you keep, write a 2-4 sentence thesis: why the valuation looks stretch
   return Array.isArray(verdicts) ? verdicts : [];
 }
 
-async function runJudgment(candidates, newsMap, earningsMap, mode) {
-  if (!candidates.length) return [];
-  const batches = chunk(candidates, JUDGE_BATCH_SIZE);
-  const settled = await Promise.allSettled(
-    batches.map((batch) => judgeBatch(batch, newsMap, earningsMap, mode)),
-  );
+// A verdict is reused only while nothing it was based on has meaningfully
+// changed: same prompt version, same latest earnings filing, price within
+// roughly 10% of where it was. This keeps the daily list from flip-flopping
+// on LLM noise, while any real change (new earnings, a big price move)
+// triggers a fresh look.
+function fingerprint(c, context, mode) {
+  const release = context.earningsMap?.[c.symbol];
+  const priceBucket = c.price > 0 ? Math.round(Math.log(c.price) / Math.log(1.1)) : 0;
+  return `${PROMPT_VERSION}|${mode}|${release?.filedDate || 'none'}|${priceBucket}`;
+}
 
+// Judges every candidate and returns { items, failed }. Candidates whose
+// batch failed fall back to their last verdict if there is one (and count as
+// failed so the status banner can say so) rather than silently vanishing.
+async function runJudgment(candidates, context, mode, verdictCache) {
+  if (!candidates.length) return { items: [], failed: 0, reused: 0 };
+
+  const now = Date.now();
   const verdictBySymbol = new Map();
-  settled.forEach((r) => {
-    if (r.status !== 'fulfilled') return;
-    r.value.forEach((v) => verdictBySymbol.set(v.symbol, v));
+  const toJudge = [];
+  let reused = 0;
+
+  for (const c of candidates) {
+    const cached = verdictCache[`${mode}:${c.symbol}`];
+    const fresh = cached && cached.fingerprint === fingerprint(c, context, mode) && now - cached.at < VERDICT_MAX_AGE_MS;
+    if (fresh) {
+      verdictBySymbol.set(c.symbol, cached);
+      reused += 1;
+    } else {
+      toJudge.push(c);
+    }
+  }
+
+  const batches = chunk(toJudge, mode === 'opportunity' ? OPPORTUNITY_BATCH_SIZE : OVERVALUED_BATCH_SIZE);
+  const settled = await Promise.allSettled(batches.map((batch) => judgeBatch(batch, context, mode)));
+
+  let failed = 0;
+  settled.forEach((r, i) => {
+    if (r.status === 'fulfilled') {
+      const returned = new Set();
+      r.value.forEach((v) => {
+        returned.add(v.symbol);
+        const candidate = batches[i].find((c) => c.symbol === v.symbol);
+        if (!candidate) return;
+        const entry = { ...v, fingerprint: fingerprint(candidate, context, mode), at: now };
+        verdictBySymbol.set(v.symbol, entry);
+        verdictCache[`${mode}:${v.symbol}`] = entry;
+      });
+      batches[i].forEach((c) => {
+        if (!returned.has(c.symbol)) failed += 1;
+      });
+    } else {
+      failed += batches[i].length;
+      batches[i].forEach((c) => {
+        const stale = verdictCache[`${mode}:${c.symbol}`];
+        if (stale) verdictBySymbol.set(c.symbol, stale);
+      });
+    }
   });
 
-  return candidates
+  if (batches.length && settled.every((r) => r.status === 'rejected')) {
+    throw new Error(`Every ${mode} judgment batch failed: ${settled[0].reason?.message || 'unknown error'}`);
+  }
+
+  const items = candidates
     .map((c) => {
       const verdict = verdictBySymbol.get(c.symbol);
       if (!verdict?.keep) return null;
+      const assessment = context.assessments?.[c.symbol];
       return {
         symbol: c.symbol,
         name: c.name,
@@ -261,44 +458,119 @@ async function runJudgment(candidates, newsMap, earningsMap, mode) {
         trailingPE: c.trailingPE,
         roe: c.roe,
         thesis: verdict.thesis,
+        ...(mode === 'opportunity'
+          ? {
+              business: verdict.business,
+              moat: verdict.moat,
+              bull: verdict.bull,
+              bear: verdict.bear,
+              marginOfSafety: assessment?.marginOfSafety ?? null,
+              profitableYears: assessment?.history?.profitableYears ?? null,
+              historyYears: assessment?.history?.yearCount ?? null,
+              medianRoe: assessment?.history?.medianRoe ?? null,
+              industry: context.profiles?.[c.symbol]?.industry ?? null,
+            }
+          : {}),
+        analyzedAt: verdict.at,
       };
     })
     .filter(Boolean);
+
+  return { items, failed, reused };
+}
+
+// Records that a rebuild attempt happened, succeeded or not, without ever
+// erasing the last good result - so a failure is always visible (via
+// lastAttemptError and lastAttemptAt outrunning generatedAt) instead of
+// silently leaving stale data with no sign anything went wrong.
+async function recordAttempt(patch) {
+  const existing = (await kvGet(VALUATIONS_KEY).catch(() => null)) || {
+    opportunities: [],
+    overvalued: [],
+    generatedAt: null,
+  };
+  const updated = { ...existing, ...patch, lastAttemptAt: Date.now() };
+  await kvSet(VALUATIONS_KEY, updated).catch(() => {});
+  return updated;
 }
 
 export async function rebuildValuations() {
-  const universe = await getSp500List();
-  const { refreshedCount } = await refreshRotationBatch(universe);
-  const [fundamentals, treasuryYield] = await Promise.all([getFundamentalsCache(), getTreasuryYield().catch(() => null)]);
-  const screened = screenUniverse(fundamentals, treasuryYield);
-  const { opportunities, overvalued } = buildShortlists(screened);
+  try {
+    const universe = await getSp500List();
+    const { refreshedCount } = await refreshAllFundamentals(universe);
+    const [fundamentals, treasuryYield] = await Promise.all([
+      getFundamentalsCache(),
+      getTreasuryYield().catch(() => null),
+    ]);
+    // Without the risk-free rate the valuation bars can't be set - fail loudly
+    // rather than quietly screening against something weaker.
+    if (treasuryYield == null) throw new Error('Could not read the 10-year Treasury yield');
 
-  const allSymbols = [...new Set([...opportunities, ...overvalued].map((c) => c.symbol))];
-  const [newsMap, earningsMap] = await Promise.all([
-    fetchNewsForSymbols(allSymbols),
-    fetchEarningsReleases(allSymbols),
-  ]);
+    const screened = screenUniverse(fundamentals, treasuryYield);
+    const { opportunities: stageOneOpportunities, overvalued } = buildShortlists(screened);
 
-  const [finalOpportunities, finalOvervalued] = await Promise.all([
-    runJudgment(opportunities, newsMap, earningsMap, 'opportunity'),
-    runJudgment(overvalued, newsMap, earningsMap, 'overvalued'),
-  ]);
+    // Stage 1.5 - the ten-year record. Only the shortlist pays for this.
+    const histories = await mapPool(stageOneOpportunities, 3, (c) => getFinancialHistory(c.symbol));
+    const assessments = {};
+    const gateRejections = [];
+    const opportunities = stageOneOpportunities.filter((c) => {
+      const assessment = assessHistory(c, histories.get(c.symbol), treasuryYield);
+      assessments[c.symbol] = assessment;
+      if (assessment.available && !assessment.passes) {
+        gateRejections.push({ symbol: c.symbol, reasons: assessment.reasons });
+        return false;
+      }
+      return true;
+    });
 
-  const result = {
-    opportunities: finalOpportunities,
-    overvalued: finalOvervalued,
-    universeSize: universe.length,
-    coveredCount: Object.keys(fundamentals).length,
-    refreshedCount,
-    treasuryYield,
-    generatedAt: Date.now(),
-  };
+    const judged = [...opportunities, ...overvalued];
+    const [newsMap, earningsMap, profileMap] = await Promise.all([
+      fetchNewsForSymbols(judged),
+      fetchEarningsReleases(judged),
+      mapPool(opportunities, 6, (c) => getBusinessProfile(c.symbol)),
+    ]);
+    const profiles = Object.fromEntries(profileMap);
 
-  await kvSet(VALUATIONS_KEY, result);
-  return result;
+    const verdictCache = (await kvGet(VERDICTS_KEY).catch(() => null)) || {};
+    const context = { newsMap, earningsMap, assessments, profiles };
+
+    const [opportunityResult, overvaluedResult] = await Promise.all([
+      runJudgment(opportunities, context, 'opportunity', verdictCache),
+      runJudgment(overvalued, { ...context, assessments: null }, 'overvalued', verdictCache),
+    ]);
+
+    await kvSet(VERDICTS_KEY, verdictCache).catch(() => {});
+
+    return await recordAttempt({
+      opportunities: opportunityResult.items,
+      overvalued: overvaluedResult.items,
+      universeSize: universe.length,
+      coveredCount: Object.keys(fundamentals).length,
+      refreshedCount,
+      treasuryYield,
+      shortlistedCount: stageOneOpportunities.length,
+      historyRejectedCount: gateRejections.length,
+      historyRejections: gateRejections.slice(0, 40),
+      judgmentFailedCount: opportunityResult.failed + overvaluedResult.failed,
+      verdictsReusedCount: opportunityResult.reused + overvaluedResult.reused,
+      generatedAt: Date.now(),
+      lastAttemptError: null,
+    });
+  } catch (error) {
+    await recordAttempt({ lastAttemptError: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
 }
 
 export async function getValuations() {
   const cached = await kvGet(VALUATIONS_KEY).catch(() => null);
-  return cached || { opportunities: [], overvalued: [], generatedAt: null };
+  return (
+    cached || {
+      opportunities: [],
+      overvalued: [],
+      generatedAt: null,
+      lastAttemptAt: null,
+      lastAttemptError: null,
+    }
+  );
 }

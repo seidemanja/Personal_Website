@@ -89,3 +89,153 @@ export async function getLatestEarningsRelease(symbol) {
 
   return { filedDate, excerpt };
 }
+
+// ---------------------------------------------------------------------------
+// Multi-year financial history (SEC XBRL "company facts")
+//
+// Buffett and Munger never judged a business on one trailing-twelve-month
+// snapshot - they wanted a long, consistent record (profitable nearly every
+// year, high returns on equity year after year, owner earnings that are
+// stable and growing, a share count that isn't being diluted). Yahoo's free
+// data only gives the latest snapshot, so this reads the company's own
+// annual (10-K) figures straight from the SEC.
+// ---------------------------------------------------------------------------
+
+const CONCEPTS = {
+  netIncome: ['NetIncomeLoss', 'ProfitLoss', 'NetIncomeLossAttributableToParent', 'NetIncomeLossAvailableToCommonStockholdersBasic'],
+  equity: ['StockholdersEquity', 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest'],
+  revenue: ['Revenues', 'RevenueFromContractWithCustomerExcludingAssessedTax', 'SalesRevenueNet'],
+  operatingIncome: ['OperatingIncomeLoss'],
+  operatingCashFlow: ['NetCashProvidedByUsedInOperatingActivities'],
+  capex: ['PaymentsToAcquirePropertyPlantAndEquipment', 'PaymentsToAcquireProductiveAssets'],
+  dilutedShares: ['WeightedAverageNumberOfDilutedSharesOutstanding'],
+};
+
+const DAY_MS = 86400000;
+
+// Annual values keyed by fiscal-period end date. A tag can carry several
+// values for one period (restatements, parent-only vs consolidated schedules),
+// so keep the largest in magnitude - the consolidated figure.
+function annualSeries(facts, tags, { flow, latestFiled = false }) {
+  let best = {};
+  for (const tag of tags) {
+    const units = facts?.['us-gaap']?.[tag]?.units;
+    const entries = units?.USD || units?.shares;
+    if (!entries) continue;
+    const byEnd = {};
+    for (const e of entries) {
+      if (e.form !== '10-K' || e.fp !== 'FY' || typeof e.val !== 'number') continue;
+      if (flow) {
+        if (!e.start) continue;
+        const days = (new Date(e.end) - new Date(e.start)) / DAY_MS;
+        if (days < 330 || days > 380) continue;
+      }
+      const prior = byEnd[e.end];
+      const replace = latestFiled
+        ? !prior || e.filed > prior.filed
+        : !prior || Math.abs(e.val) > Math.abs(prior.val);
+      if (replace) byEnd[e.end] = { val: e.val, filed: e.filed };
+    }
+    // Prefer the first tag that has data; otherwise fall through to the next.
+    const flat = Object.fromEntries(Object.entries(byEnd).map(([end, v]) => [end, v.val]));
+    if (Object.keys(flat).length > Object.keys(best).length) best = flat;
+    if (Object.keys(best).length >= 5) break;
+  }
+  return best;
+}
+
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+// Older filings aren't always restated for stock splits, which shows up as an
+// absurd share-count swing - treat anything implausible as unknown rather than
+// misreporting a split as dilution.
+function sensibleShareChange(before, after) {
+  if (!before || !after) return null;
+  const change = after / before - 1;
+  return change >= -0.6 && change <= 1.0 ? change : null;
+}
+
+// Returns a compact record of the company's last ~10 fiscal years, or null if
+// the SEC data isn't usable (foreign filers, unusual tagging, too short).
+export async function getFinancialHistory(symbol) {
+  const cikMap = await getTickerToCikMap();
+  const cik = cikMap[symbol];
+  if (!cik) return null;
+
+  const data = await (await secFetch(`https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`)).json();
+  const facts = data?.facts;
+  if (!facts) return null;
+
+  const netIncome = annualSeries(facts, CONCEPTS.netIncome, { flow: true });
+  const equity = annualSeries(facts, CONCEPTS.equity, { flow: false });
+  const revenue = annualSeries(facts, CONCEPTS.revenue, { flow: true });
+  const operatingIncome = annualSeries(facts, CONCEPTS.operatingIncome, { flow: true });
+  const ocf = annualSeries(facts, CONCEPTS.operatingCashFlow, { flow: true });
+  const capex = annualSeries(facts, CONCEPTS.capex, { flow: true });
+  // Latest-filed value so older years reflect any later stock-split restatement.
+  const shares = annualSeries(facts, CONCEPTS.dilutedShares, { flow: true, latestFiled: true });
+
+  const yearEnds = Object.keys(netIncome).sort().slice(-10);
+  if (yearEnds.length < 4) return null;
+
+  const years = yearEnds.map((end) => {
+    const ni = netIncome[end];
+    const eq = equity[end];
+    const rev = revenue[end];
+    const opInc = operatingIncome[end];
+    const cash = ocf[end];
+    return {
+      year: end.slice(0, 4),
+      netIncome: ni,
+      roe: eq > 0 ? ni / eq : null,
+      operatingMargin: rev > 0 && opInc != null ? opInc / rev : null,
+      ownerEarnings: cash != null ? cash - (capex[end] ?? 0) : null,
+      revenue: rev ?? null,
+      shares: shares[end] ?? null,
+    };
+  });
+
+  const profitableYears = years.filter((y) => y.netIncome > 0).length;
+  const roes = years.map((y) => y.roe).filter((v) => v != null);
+  const margins = years.map((y) => y.operatingMargin).filter((v) => v != null);
+  const ownerEarnings = years.map((y) => y.ownerEarnings).filter((v) => v != null);
+  const recentNetIncome = years.slice(-5).map((y) => y.netIncome);
+  const recentOwnerEarnings = years.slice(-5).map((y) => y.ownerEarnings).filter((v) => v != null);
+
+  const firstShares = years.find((y) => y.shares)?.shares;
+  const lastShares = [...years].reverse().find((y) => y.shares)?.shares;
+  const fiveBackShares = years.length >= 6 ? years[years.length - 6].shares : null;
+
+  return {
+    yearCount: years.length,
+    firstYear: years[0].year,
+    lastYear: years[years.length - 1].year,
+    latestNetIncome: years[years.length - 1].netIncome,
+    profitableYears,
+    medianRoe: median(roes),
+    minRoe: roes.length ? Math.min(...roes) : null,
+    medianOperatingMargin: median(margins),
+    minOperatingMargin: margins.length ? Math.min(...margins) : null,
+    maxOperatingMargin: margins.length ? Math.max(...margins) : null,
+    normalizedNetIncome: median(recentNetIncome),
+    normalizedOwnerEarnings: recentOwnerEarnings.length >= 3 ? median(recentOwnerEarnings) : null,
+    ownerEarningsPositiveYears: ownerEarnings.filter((v) => v > 0).length,
+    ownerEarningsYears: ownerEarnings.length,
+    revenueFirst: years[0].revenue,
+    revenueLast: years[years.length - 1].revenue,
+    shareChangeFiveYear: sensibleShareChange(fiveBackShares, lastShares),
+    shareChangeFull: sensibleShareChange(firstShares, lastShares),
+    series: years.map((y) => ({
+      year: y.year,
+      ni: y.netIncome,
+      roe: y.roe,
+      om: y.operatingMargin,
+      oe: y.ownerEarnings,
+    })),
+  };
+}
