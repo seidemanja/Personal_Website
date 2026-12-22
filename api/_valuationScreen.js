@@ -2,6 +2,7 @@ import { kvGet, kvSet } from './_kv.js';
 import { getSp500List } from './_sp500Universe.js';
 import { refreshRotationBatch, getFundamentalsCache, getTreasuryYield } from './_sp500Fundamentals.js';
 import { searchNews } from './_yahooNews.js';
+import { getLatestEarningsRelease } from './_secFilings.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
 
 const VALUATIONS_KEY = 'stocks:sp500:valuations:v1';
@@ -113,12 +114,43 @@ async function fetchNewsForSymbols(symbols) {
   return map;
 }
 
+// The company's own official earnings-release exhibit from its most recent
+// 8-K (SEC item 2.02), fetched directly from SEC EDGAR - tied to the exact
+// right company with no ambiguity, and in the company's own words, which is
+// exactly where a one-time item or a GAAP-vs-adjusted distinction actually
+// gets explained. Falls back to null (news alone) on any failure - a missing
+// filing shouldn't block judging the candidate.
+// SEC's fair-use policy asks for no more than ~10 requests/second - each
+// candidate needs 2 SEC requests, so a small worker pool (not one burst of
+// ~50-100 simultaneous requests) keeps this comfortably within that.
+const SEC_CONCURRENCY = 4;
+
+async function fetchEarningsReleases(symbols) {
+  const map = {};
+  let index = 0;
+
+  async function worker() {
+    while (index < symbols.length) {
+      const symbol = symbols[index++];
+      try {
+        map[symbol] = await getLatestEarningsRelease(symbol);
+      } catch {
+        map[symbol] = null;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: SEC_CONCURRENCY }, worker));
+  return map;
+}
+
 function formatPct(value) {
   return value == null ? 'n/a' : `${(value * 100).toFixed(1)}%`;
 }
 
-function describeCandidate(c, newsMap) {
+function describeCandidate(c, newsMap, earningsMap) {
   const news = (newsMap[c.symbol] || []).map((a) => `"${a.title}"`).join('; ') || 'none found';
+  const release = earningsMap?.[c.symbol];
   return [
     `${c.symbol} (${c.name}, ${c.sector || 'Unknown sector'})`,
     `Price $${c.price?.toFixed(2)}, analyst target $${c.targetMeanPrice?.toFixed(2) ?? 'n/a'} (${formatPct(c.upside)} implied upside)`,
@@ -126,6 +158,9 @@ function describeCandidate(c, newsMap) {
     `ROE ${formatPct(c.roe)}, operating margin ${formatPct(c.operatingMargin)}, debt/equity ${c.debtToEquity?.toFixed(0) ?? 'n/a'}`,
     `Revenue growth ${formatPct(c.revenueGrowth)}, earnings growth ${formatPct(c.earningsGrowth)}, FCF yield ${formatPct(c.fcfYield)}`,
     `Recent headlines: ${news}`,
+    release
+      ? `Company's own latest earnings release (filed ${release.filedDate}): ${release.excerpt}`
+      : `Company's own latest earnings release: not found.`,
   ].join('\n  ');
 }
 
@@ -150,21 +185,21 @@ const JUDGE_SCHEMA = {
   additionalProperties: false,
 };
 
-async function judgeBatch(candidates, newsMap, mode) {
-  const candidateBlock = candidates.map((c) => describeCandidate(c, newsMap)).join('\n\n');
+async function judgeBatch(candidates, newsMap, earningsMap, mode) {
+  const candidateBlock = candidates.map((c) => describeCandidate(c, newsMap, earningsMap)).join('\n\n');
 
   const instructions =
     mode === 'opportunity'
       ? `You are evaluating stocks the way Warren Buffett and Charlie Munger would: a durable economic moat (pricing power, brand, switching costs, scale), consistently high and stable return on equity, a conservative balance sheet (low debt), predictable (not just high) earnings growth, and - critically - a real margin of safety between the current price and what the business is actually worth, not just a statistically low P/E. "A wonderful company at a fair price beats a fair company at a wonderful price."
 
-Before trusting the fundamentals below at face value, use the recent headlines (including any specifically about the latest earnings report) to check whether reported earnings, margins, or growth are distorted by something that isn't the core operating business - a one-time gain or loss, an asset sale, a legal settlement, an acquisition's accounting effects, or a mark-to-market swing on an equity stake the company holds in another business. Buffett has repeatedly told his own shareholders to look past exactly this kind of GAAP noise in Berkshire's own reported earnings. If a headline P/E or ROE looks better (or worse) than the underlying business really is for this reason, judge the business on what you can tell about its real operating economics instead, and say so in the thesis.
+Before trusting the fundamentals below at face value, use the company's own latest earnings release (its actual words - the most reliable source for this) and the recent headlines to check whether reported earnings, margins, or growth are distorted by something that isn't the core operating business - a one-time gain or loss, an asset sale, a legal settlement, an acquisition's accounting effects, or a mark-to-market swing on an equity stake the company holds in another business. Buffett has repeatedly told his own shareholders to look past exactly this kind of GAAP noise in Berkshire's own reported earnings - the earnings release itself will often explicitly separate GAAP from adjusted/operating figures, which is exactly the distinction to look for. If a headline P/E or ROE looks better (or worse) than the underlying business really is for this reason, judge the business on what you can tell about its real operating economics instead, and say so in the thesis.
 
 For each candidate below, decide if it is a genuine opportunity Buffett or Munger would actually act on right now, considering both the fundamentals and the recent headlines (which may reveal risks or catalysts the numbers alone don't show). Hold this to their real bar, not a lenient one: they passed on the overwhelming majority of businesses they ever looked at, and have gone years at a time holding cash rather than buying anything, specifically because nothing cleared their bar. It is completely fine, and expected, for you to keep none of these candidates, or only one or two, if that's genuinely what the evidence supports - do not keep something just to have something to show. Keep it only if the moat is real and durable (not just decent margins for now), the quality is genuinely high and consistent (not merely passing a minimum threshold), and the discount to what the business is actually worth is real and substantial - not a technicality. Set keep to false for anything that is merely good, merely cheap-looking, or has any real doubt attached to the moat or the price.
 
 For items you keep, write a 2-4 sentence thesis: what the moat/quality case is, why the price looks attractively below the business's worth, and any risk worth flagging from the recent news. For items you reject, you can still set a brief thesis explaining why, or leave it short.`
       : `You are evaluating stocks the way Warren Buffett and Charlie Munger would, specifically looking for ones that currently look overvalued - priced for perfection, or priced well above what the business's actual quality and growth can justify, considering recent headlines as well as the fundamentals.
 
-Before trusting the fundamentals below at face value, use the recent headlines (including any specifically about the latest earnings report) to check whether reported earnings, margins, or growth are flattered by something that isn't the core operating business - a one-time gain, an asset sale, or a mark-to-market swing on an investment the company holds. A stock that looks expensive even on numbers that are themselves inflated by a one-time item is more overvalued than the headline multiple already suggests, not less - note this in the thesis if it applies.
+Before trusting the fundamentals below at face value, use the company's own latest earnings release and the recent headlines to check whether reported earnings, margins, or growth are flattered by something that isn't the core operating business - a one-time gain, an asset sale, or a mark-to-market swing on an investment the company holds. A stock that looks expensive even on numbers that are themselves inflated by a one-time item is more overvalued than the headline multiple already suggests, not less - note this in the thesis if it applies.
 
 For each candidate below, decide if it genuinely looks overvalued enough to be worth flagging (not just "a bit pricey" - genuinely stretched). Set keep to false if it's merely fairly valued or only mildly rich.
 
@@ -200,10 +235,12 @@ For items you keep, write a 2-4 sentence thesis: why the valuation looks stretch
   return Array.isArray(verdicts) ? verdicts : [];
 }
 
-async function runJudgment(candidates, newsMap, mode) {
+async function runJudgment(candidates, newsMap, earningsMap, mode) {
   if (!candidates.length) return [];
   const batches = chunk(candidates, JUDGE_BATCH_SIZE);
-  const settled = await Promise.allSettled(batches.map((batch) => judgeBatch(batch, newsMap, mode)));
+  const settled = await Promise.allSettled(
+    batches.map((batch) => judgeBatch(batch, newsMap, earningsMap, mode)),
+  );
 
   const verdictBySymbol = new Map();
   settled.forEach((r) => {
@@ -237,11 +274,14 @@ export async function rebuildValuations() {
   const { opportunities, overvalued } = buildShortlists(screened);
 
   const allSymbols = [...new Set([...opportunities, ...overvalued].map((c) => c.symbol))];
-  const newsMap = await fetchNewsForSymbols(allSymbols);
+  const [newsMap, earningsMap] = await Promise.all([
+    fetchNewsForSymbols(allSymbols),
+    fetchEarningsReleases(allSymbols),
+  ]);
 
   const [finalOpportunities, finalOvervalued] = await Promise.all([
-    runJudgment(opportunities, newsMap, 'opportunity'),
-    runJudgment(overvalued, newsMap, 'overvalued'),
+    runJudgment(opportunities, newsMap, earningsMap, 'opportunity'),
+    runJudgment(overvalued, newsMap, earningsMap, 'overvalued'),
   ]);
 
   const result = {
