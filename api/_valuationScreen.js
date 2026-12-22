@@ -13,6 +13,7 @@ import {
   getAnnualReport,
   getAnnualReportFullText,
   searchAnnualReport,
+  extractLitigationDisclosure,
   STANDARD_RED_FLAGS,
 } from './_secFilings.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
@@ -26,7 +27,7 @@ const OPPORTUNITY_BATCH_SIZE = 2;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 9;
+const PROMPT_VERSION = 10;
 // Parallel AI calls are capped (a burst of large requests risks rate limits),
 // and a deadline stops new calls before the function's time budget runs out.
 const JUDGE_CONCURRENCY = 4;
@@ -507,7 +508,7 @@ Hold this to their real bar. They passed on the overwhelming majority of busines
 
 Each candidate also carries a note on how Buffett and Munger judged that particular kind of business (an insurer is judged differently from a software company or a utility). Apply it: it names the specific measures that matter for that industry and the traps they watched for.
 
-They read the actual annual report, not summaries. Use the excerpts of the company's latest 10-K provided (business, risk factors, management's discussion) to check what the business really is and how management describes its own results, strategy, and capital allocation, and to find risks the headline numbers hide. The 10-K excerpts are only the opening of each section. A targeted search of the whole filing is also provided: it looks for the specific issues the recent news raises plus a standard list of red flags (litigation, restatements, going-concern doubt, customer concentration, impairments, related-party dealings). Cross-check the news against what the company itself discloses - a serious issue in the headlines that the filing is silent on, or one the filing discloses that the headlines treat lightly, both matter. Where an excerpt or search is missing, say your view rests on less information.
+They read the actual annual report, not summaries. Use the excerpts of the company's latest 10-K provided (business, risk factors, management's discussion) to check what the business really is and how management describes its own results, strategy, and capital allocation, and to find risks the headline numbers hide. The 10-K excerpts are only the opening of each section. A targeted search of the whole filing is also provided: it looks for the specific issues the recent news raises plus a standard list of red flags (litigation, restatements, going-concern doubt, customer concentration, impairments, related-party dealings). The first topic in that search is the filing's own description of its lawsuits, investigations and settlements (the legal-contingency note): read it for what is actually alleged, who is suing or investigating, the status, and any amounts accrued or estimated, and weigh whether it could threaten the business, its reputation with customers, or its regulators' goodwill. If it is empty, the filing describes no material litigation. Cross-check the news against what the company itself discloses - a serious issue in the headlines that the filing is silent on, or one the filing discloses that the headlines treat lightly, both matter. Where an excerpt or search is missing, say your view rests on less information.
 
 For every candidate (kept or not) fill in:
 - business: one short paragraph (2-4 sentences) in plain language on what the company actually does and how it makes money, based on the profile provided.
@@ -852,7 +853,11 @@ async function buildTargetedSearch(candidates, newsMap, earningsMap, profiles) {
     if (!text) return;
     const newsTopics = (topicsBySymbol[c.symbol] || []).map((t) => ({ topic: `In the news: ${t.topic}`, keywords: t.keywords }));
     const lens = sectorProfile(c.sector, profiles?.[c.symbol]?.industry);
-    targeted[c.symbol] = searchAnnualReport(text, [...newsTopics, ...(lens?.topics || []), ...STANDARD_RED_FLAGS]);
+    const found = searchAnnualReport(text, [...newsTopics, ...(lens?.topics || []), ...STANDARD_RED_FLAGS]);
+    // Always read the filing's own description of its lawsuits, investigations
+    // and settlements (the legal-contingency note) - for every candidate.
+    const litigation = extractLitigationDisclosure(text);
+    targeted[c.symbol] = [{ topic: "The filing's own description of its lawsuits, investigations and settlements (legal-contingency note)", passages: litigation }, ...found];
   });
   return targeted;
 }

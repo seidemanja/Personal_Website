@@ -391,6 +391,36 @@ export const STANDARD_RED_FLAGS = [
   { topic: 'Related-party dealings', keywords: ['related party', 'related-party'] },
 ];
 
+// The litigation and legal-contingency note buried in the financial statements
+// is where real lawsuits, investigations and settlements are described - the
+// keyword search finds mentions, but not that note. A case description is
+// unmistakable: plaintiffs, defendants, courts, complaints, motions. So score
+// stretches of the filing by how densely they use that language and return the
+// densest ones (the actual case descriptions, wherever the company put them).
+const CASE_TERMS = /\b(plaintiffs?|defendants?|putative|complaints?|motion to dismiss|class action|derivative (?:action|suit|lawsuit|complaint)|district court|court of|subpoena|civil investigative demand|wells notice|settlement|alleg\w+|filed (?:a|an|suit)|attorneys? general)\b/gi;
+const LITIGATION_BLOCK = 4500;
+const LITIGATION_STEP = 1500;
+const LITIGATION_MIN_SCORE = 12;
+
+export function extractLitigationDisclosure(text, { maxBlocks = 2 } = {}) {
+  if (!text) return [];
+  const blocks = [];
+  for (let start = 0; start + 800 < text.length; start += LITIGATION_STEP) {
+    const passage = text.slice(start, start + LITIGATION_BLOCK);
+    if (looksLikeContents(passage)) continue;
+    const score = (passage.match(CASE_TERMS) || []).length;
+    if (score >= LITIGATION_MIN_SCORE) blocks.push({ start, score });
+  }
+  blocks.sort((a, b) => b.score - a.score);
+  const chosen = [];
+  for (const block of blocks) {
+    if (chosen.some((c) => Math.abs(c.start - block.start) < LITIGATION_BLOCK)) continue;
+    chosen.push(block);
+    if (chosen.length >= maxBlocks) break;
+  }
+  return chosen.sort((a, b) => a.start - b.start).map((b) => text.slice(b.start, b.start + LITIGATION_BLOCK).trim());
+}
+
 const WINDOW = 600;
 
 // A table of contents (or an index of cross-references) mentions every topic
