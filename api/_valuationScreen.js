@@ -26,7 +26,7 @@ const OPPORTUNITY_BATCH_SIZE = 2;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 7;
+const PROMPT_VERSION = 8;
 // Parallel AI calls are capped (a burst of large requests risks rate limits),
 // and a deadline stops new calls before the function's time budget runs out.
 const JUDGE_CONCURRENCY = 4;
