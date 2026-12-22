@@ -7,13 +7,21 @@ const TICKER_MAP_KEY = 'stocks:sec:tickerCikMap:v1';
 const TICKER_MAP_TTL_MS = 30 * 24 * 3600000; // CIK assignments essentially never change
 const EXCERPT_MAX_CHARS = 4000;
 
+// SEC asks automated clients to stay under ~10 requests/second and answers
+// 429 when they don't - back off and retry rather than failing the company.
 async function secFetch(url) {
-  const response = await fetch(url, {
-    headers: { 'User-Agent': SEC_USER_AGENT, 'Accept-Encoding': 'gzip, deflate' },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new Error(`SEC returned ${response.status} for ${url}`);
-  return response;
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const response = await fetch(url, {
+      headers: { 'User-Agent': SEC_USER_AGENT, 'Accept-Encoding': 'gzip, deflate' },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (response.ok) return response;
+    lastStatus = response.status;
+    if (response.status !== 429 && response.status < 500) break;
+    await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+  }
+  throw new Error(`SEC returned ${lastStatus} for ${url}`);
 }
 
 async function fetchTickerToCikMap() {
@@ -26,14 +34,24 @@ async function fetchTickerToCikMap() {
   return map;
 }
 
-async function getTickerToCikMap() {
-  const cached = await kvGet(TICKER_MAP_KEY).catch(() => null);
-  if (cached?.map && Date.now() - cached.fetchedAt < TICKER_MAP_TTL_MS) {
-    return cached.map;
+let tickerMapPromise = null;
+
+// One shared lookup per process, so a burst of parallel callers makes a single
+// request for the ticker list instead of one each.
+function getTickerToCikMap() {
+  if (!tickerMapPromise) {
+    tickerMapPromise = (async () => {
+      const cached = await kvGet(TICKER_MAP_KEY).catch(() => null);
+      if (cached?.map && Date.now() - cached.fetchedAt < TICKER_MAP_TTL_MS) return cached.map;
+      const map = await fetchTickerToCikMap();
+      await kvSet(TICKER_MAP_KEY, { map, fetchedAt: Date.now() }).catch(() => {});
+      return map;
+    })().catch((error) => {
+      tickerMapPromise = null;
+      throw error;
+    });
   }
-  const map = await fetchTickerToCikMap();
-  await kvSet(TICKER_MAP_KEY, { map, fetchedAt: Date.now() }).catch(() => {});
-  return map;
+  return tickerMapPromise;
 }
 
 function stripHtml(html) {
@@ -251,7 +269,7 @@ export async function getFinancialHistory(symbol) {
 // ---------------------------------------------------------------------------
 
 const TENK_TTL_MS = 120 * 24 * 3600000;
-const SECTION_CHARS = { business: 7000, risks: 6000, mdna: 7000 };
+const SECTION_CHARS = { business: 25000, risks: 25000, mdna: 40000 };
 
 // Finds the section between a start and end heading. A 10-K mentions each item
 // heading twice (table of contents, then the real section), so take the
@@ -283,8 +301,7 @@ function extractSection(text, startPattern, endPattern, maxChars) {
   return text.slice(best.start, best.start + Math.min(best.length, maxChars)).trim();
 }
 
-export async function getAnnualReport(symbol) {
-  const cacheKey = `stocks:sec:10k:v2:${symbol}`;
+async function findLatestTenK(symbol) {
   const cikMap = await getTickerToCikMap();
   const cik = cikMap[symbol];
   if (!cik) return null;
@@ -296,12 +313,26 @@ export async function getAnnualReport(symbol) {
   if (index === -1) return null;
 
   const accession = recent.accessionNumber[index];
-  const cached = await kvGet(cacheKey).catch(() => null);
-  if (cached?.accession === accession && Date.now() - cached.fetchedAt < TENK_TTL_MS) return cached.report;
+  return {
+    accession,
+    filedDate: recent.filingDate[index],
+    url: `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accession.replace(/-/g, '')}/${recent.primaryDocument[index]}`,
+  };
+}
 
-  const url = `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${accession.replace(/-/g, '')}/${recent.primaryDocument[index]}`;
-  const html = await (await secFetch(url)).text();
+export async function getAnnualReport(symbol) {
+  const cacheKey = `stocks:sec:10k:v3:${symbol}`;
+  const found = await findLatestTenK(symbol);
+  if (!found) return null;
+
+  const cached = await kvGet(cacheKey).catch(() => null);
+  if (cached?.accession === found.accession && Date.now() - cached.fetchedAt < TENK_TTL_MS) return cached.report;
+
+  const html = await (await secFetch(found.url)).text();
   const text = stripHtml(html);
+  const accession = found.accession;
+  const recent = { filingDate: [found.filedDate] };
+  const index = 0;
 
   const business = extractSection(text, /item\s*1\s*[.:\-–—]?\s*business/gi, /item\s*1a\s*[.:\-–—]?\s*risk\s*factors/i, SECTION_CHARS.business);
   const risks = extractSection(text, /item\s*1a\s*[.:\-–—]?\s*risk\s*factors/gi, /item\s*1b\s*[.:\-–—]?\s*unresolved|item\s*2\s*[.:\-–—]?\s*properties/i, SECTION_CHARS.risks);
@@ -316,4 +347,69 @@ export async function getAnnualReport(symbol) {
   const report = { filedDate: recent.filingDate[index], business, risks, mdna };
   await kvSet(cacheKey, { accession, fetchedAt: Date.now(), report }).catch(() => {});
   return report;
+}
+
+// ---------------------------------------------------------------------------
+// Targeted search of the whole 10-K
+//
+// The excerpts above are only the opening of a few sections. A careful reader
+// also goes looking for specific things - what the news says is going on, and
+// the standard red flags - wherever in the filing they are discussed.
+// ---------------------------------------------------------------------------
+
+export async function getAnnualReportFullText(symbol) {
+  const found = await findLatestTenK(symbol);
+  if (!found) return null;
+  const html = await (await secFetch(found.url)).text();
+  return stripHtml(html);
+}
+
+export const STANDARD_RED_FLAGS = [
+  { topic: 'Legal proceedings and litigation', keywords: ['legal proceedings', 'class action', 'subpoena', 'consent decree', 'civil investigative demand'] },
+  { topic: 'Internal controls and restatements', keywords: ['material weakness', 'restatement', 'restated'] },
+  { topic: 'Going concern', keywords: ['substantial doubt', 'going concern'] },
+  { topic: 'Customer concentration', keywords: ['largest customer', 'one customer', 'accounted for more than 10%', 'accounted for 10%'] },
+  { topic: 'Goodwill and asset impairments', keywords: ['goodwill impairment', 'impairment of goodwill', 'impairment charge'] },
+  { topic: 'Related-party dealings', keywords: ['related party', 'related-party'] },
+];
+
+const WINDOW = 600;
+const MAX_PASSAGES_PER_TOPIC = 2;
+const MAX_TOTAL_CHARS = 18000;
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Returns [{ topic, passages: [text, ...] }] for the topics that actually
+// appear in the filing; topics with no match are omitted (that absence is
+// itself information, so the judge is told which topics were searched).
+export function searchAnnualReport(text, topics) {
+  if (!text) return [];
+  const used = [];
+  const results = [];
+  let total = 0;
+
+  for (const { topic, keywords } of topics) {
+    const passages = [];
+    for (const keyword of keywords || []) {
+      if (!keyword || keyword.length < 4) continue;
+      const pattern = new RegExp(escapeRegex(keyword), 'gi');
+      let match;
+      let seen = 0;
+      while ((match = pattern.exec(text)) && seen < 8 && passages.length < MAX_PASSAGES_PER_TOPIC) {
+        seen += 1;
+        const start = Math.max(0, match.index - WINDOW);
+        const end = Math.min(text.length, match.index + keyword.length + WINDOW);
+        if (used.some(([a, b]) => start < b && end > a)) continue;
+        if (total + (end - start) > MAX_TOTAL_CHARS) break;
+        used.push([start, end]);
+        total += end - start;
+        passages.push(text.slice(start, end).trim());
+      }
+      if (passages.length >= MAX_PASSAGES_PER_TOPIC) break;
+    }
+    results.push({ topic, passages });
+  }
+  return results;
 }

@@ -545,7 +545,7 @@ function getValuationWarnings(valuations) {
   if (valuations.judgmentFailedCount > 0) {
     warnings.push({
       level: 'warn',
-      text: `${valuations.judgmentFailedCount} candidate${valuations.judgmentFailedCount === 1 ? '' : 's'} could not be analyzed in the latest scan (AI step failed) and may be missing or showing an older verdict.`,
+      text: `${valuations.judgmentFailedCount} candidate${valuations.judgmentFailedCount === 1 ? '' : 's'} could not be analyzed in the latest scan (AI step failed) and may be missing or showing an older verdict.${valuations.judgmentErrors?.length ? ` Reason: ${valuations.judgmentErrors[0]}` : ''}`,
     });
   }
   return warnings;
@@ -593,6 +593,12 @@ function ValuationDetail({ info }) {
           <h4 className={styles.valuationDetailHeading}>Competitive moat</h4>
           <p>{info.moat}</p>
         </>
+      ) : null}
+      {isOpportunity && info.decisionReason ? (
+        <div className={styles.decisionBox}>
+          <h4 className={styles.valuationDetailHeading}>Would Buffett &amp; Munger buy it now? Yes</h4>
+          <p>{info.decisionReason}</p>
+        </div>
       ) : null}
       <h4 className={styles.valuationDetailHeading}>Verdict</h4>
       <p>{info.thesis}</p>
@@ -2176,6 +2182,11 @@ export default function StockTrackerPage() {
                   </div>
                   {item.business ? <p className={styles.valuationBusiness}>{item.business}</p> : null}
                   <p>{item.thesis}</p>
+                  {item.decisionReason ? (
+                    <p className={styles.valuationDecision}>
+                      <strong>Would they buy now? Yes.</strong> {item.decisionReason}
+                    </p>
+                  ) : null}
                   <span className={styles.valuationMore}>View bull &amp; bear case →</span>
                 </button>
               ))}

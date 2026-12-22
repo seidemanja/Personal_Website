@@ -816,3 +816,18 @@ tbody .stickyCol {
   background: #fef2f2;
   border-left-color: #dc2626;
 }
+
+.decisionBox {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #eef2ff;
+  border-left: 4px solid #4338ca;
+}
+
+.valuationDecision {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #eef2ff;
+}
