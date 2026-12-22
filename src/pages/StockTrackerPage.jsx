@@ -1928,12 +1928,12 @@ export default function StockTrackerPage() {
         <div className={styles.section}>
           <h2 className={styles.newsSectionHeading}>All AI Headlines</h2>
           <p className={styles.muted}>
-            From major AI labs and tech outlets (The Verge, Ars Technica,
-            Wired, OpenAI, Google AI, MIT Technology Review, Meta, Microsoft)
-            and well-known AI newsletters/commentators (Rowan Cheung, Ben's
-            Bites, TLDR AI, Jack Clark, Latent Space, Simon Willison, Sam
-            Altman, Zvi Mowshowitz, Gary Marcus, Ethan Mollick) - recency
-            varies by how often each one actually posts.
+            From major AI labs and tech companies (The Verge, Ars Technica,
+            Wired, OpenAI, Google, Google AI, MIT Technology Review, Meta,
+            Microsoft, Nvidia) and well-known AI newsletters/commentators
+            (Rowan Cheung, Ben's Bites, TLDR AI, Jack Clark, Latent Space,
+            Simon Willison, Sam Altman, Zvi Mowshowitz, Gary Marcus, Ethan
+            Mollick) - recency varies by how often each one actually posts.
           </p>
           <NewsFeed articles={aiNewsArticles} emptyText="No recent AI headlines found." />
         </div>

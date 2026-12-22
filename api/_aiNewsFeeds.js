@@ -13,6 +13,8 @@ const FEEDS = [
   { name: 'MIT Technology Review', url: 'https://www.technologyreview.com/feed/' },
   { name: 'Meta', url: 'https://about.fb.com/news/feed/', windowHours: 336 },
   { name: 'Microsoft', url: 'https://blogs.microsoft.com/feed/', windowHours: 408 },
+  { name: 'Nvidia', url: 'https://blogs.nvidia.com/feed/', windowHours: 336 },
+  { name: 'Google', url: 'https://blog.google/rss/', windowHours: 336 },
   // Popular AI newsletters/commentators with their own public feeds - each
   // given a window matched to its actual publishing cadence (checked
   // directly against each feed) so a quieter one doesn't just disappear.
