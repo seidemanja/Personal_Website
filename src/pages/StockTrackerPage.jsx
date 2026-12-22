@@ -1396,6 +1396,8 @@ export default function StockTrackerPage() {
   const [focusedSymbol, setFocusedSymbol] = useState(null);
   const [lists, setLists] = useState(() => readLists());
   const [activeListId, setActiveListId] = useState(null);
+  const [serverSyncReady, setServerSyncReady] = useState(false);
+  const skipNextServerPush = useRef(true);
   const [globalNews, setGlobalNews] = useState(null);
   const [truthPosts, setTruthPosts] = useState([]);
   const [watchlistNews, setWatchlistNews] = useState(null);
@@ -1439,6 +1441,56 @@ export default function StockTrackerPage() {
   useEffect(() => {
     writeLists(lists);
   }, [lists]);
+
+  // One-time server sync on login: if the server already has saved lists,
+  // they're the source of truth (replaces this device's local copy). If the
+  // server has never been saved to, push this device's current local lists
+  // up once - this is what migrates a phone's existing data to the server
+  // the first time server storage is available.
+  useEffect(() => {
+    if (authState !== 'in') return undefined;
+    let cancelled = false;
+
+    callStocksApi('/api/stocks-data')
+      .then((body) => {
+        if (cancelled) return;
+        if (Array.isArray(body?.lists)) {
+          skipNextServerPush.current = true;
+          setLists(body.lists);
+        } else if (lists.length) {
+          callStocksApi('/api/stocks-data', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lists }),
+          }).catch(() => {});
+        }
+        setServerSyncReady(true);
+      })
+      .catch(() => {
+        if (!cancelled) setServerSyncReady(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // Runs once per login, not on every `lists` change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authState]);
+
+  // After the initial sync above, push any further local change up to the
+  // server too, so edits made here show up on other devices.
+  useEffect(() => {
+    if (!serverSyncReady) return;
+    if (skipNextServerPush.current) {
+      skipNextServerPush.current = false;
+      return;
+    }
+    callStocksApi('/api/stocks-data', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lists }),
+    }).catch(() => {});
+  }, [lists, serverSyncReady]);
 
   useEffect(() => {
     if (authState !== 'in') return;
