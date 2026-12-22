@@ -840,3 +840,22 @@ tbody .stickyCol {
   border-radius: 999px;
   padding: 2px 8px;
 }
+
+.gapBox {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border-left: 4px solid #d97706;
+}
+
+.gapBox ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.gapNote {
+  margin-top: 6px;
+  font-size: 0.85rem;
+  color: #b45309;
+}

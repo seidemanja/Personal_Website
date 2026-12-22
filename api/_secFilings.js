@@ -154,10 +154,12 @@ function annualSeries(facts, tags, { flow, latestFiled = false }) {
         : !prior || Math.abs(e.val) > Math.abs(prior.val);
       if (replace) byEnd[e.end] = { val: e.val, filed: e.filed };
     }
-    // Prefer the first tag that has data; otherwise fall through to the next.
-    const flat = Object.fromEntries(Object.entries(byEnd).map(([end, v]) => [end, v.val]));
-    if (Object.keys(flat).length > Object.keys(best).length) best = flat;
-    if (Object.keys(best).length >= 5) break;
+    // Earlier tags win; later tags only fill fiscal years the earlier ones
+    // lack (companies change which tag they use, e.g. when an accounting
+    // standard is adopted, and one tag alone then stops years short of today).
+    for (const [end, v] of Object.entries(byEnd)) {
+      if (!(end in best)) best[end] = v.val;
+    }
   }
   return best;
 }
@@ -331,7 +333,7 @@ async function findLatestTenK(symbol) {
 }
 
 export async function getAnnualReport(symbol) {
-  const cacheKey = `stocks:sec:10k:v3:${symbol}`;
+  const cacheKey = `stocks:sec:10k:v4:${symbol}`;
   const found = await findLatestTenK(symbol);
   if (!found) return null;
 
@@ -353,8 +355,14 @@ export async function getAnnualReport(symbol) {
     SECTION_CHARS.mdna,
   );
 
-  if (!business && !risks && !mdna) return null;
-  const report = { filedDate: recent.filingDate[index], business, risks, mdna };
+  // Some filings (e.g. Honeywell's) have no standard "Item N" headings, so a
+  // section can't always be located. Say so rather than pretend it was read.
+  const missing = [
+    !business && 'Business (Item 1)',
+    !risks && 'Risk Factors (Item 1A)',
+    !mdna && "Management's Discussion (Item 7)",
+  ].filter(Boolean);
+  const report = { filedDate: recent.filingDate[index], business, risks, mdna, missing };
   await kvSet(cacheKey, { accession, fetchedAt: Date.now(), report }).catch(() => {});
   return report;
 }
@@ -375,7 +383,7 @@ export async function getAnnualReportFullText(symbol) {
 }
 
 export const STANDARD_RED_FLAGS = [
-  { topic: 'Legal proceedings and litigation', keywords: ['legal proceedings', 'class action', 'subpoena', 'consent decree', 'civil investigative demand'] },
+  { topic: 'Legal proceedings and litigation', keywords: ['litigation', 'contingencies', 'lawsuit', 'class action', 'legal proceedings', 'subpoena', 'consent decree', 'civil investigative demand'] },
   { topic: 'Internal controls and restatements', keywords: ['material weakness', 'restatement', 'restated'] },
   { topic: 'Going concern', keywords: ['substantial doubt', 'going concern'] },
   { topic: 'Customer concentration', keywords: ['largest customer', 'one customer', 'accounted for more than 10%', 'accounted for 10%'] },
@@ -384,6 +392,16 @@ export const STANDARD_RED_FLAGS = [
 ];
 
 const WINDOW = 600;
+
+// A table of contents (or an index of cross-references) mentions every topic
+// next to a run of "Item N" entries and page numbers - not real disclosure.
+function looksLikeContents(passage) {
+  const itemRefs = (passage.match(/\bitem\s*\d+[ab]?\b/gi) || []).length;
+  const pageRefs = (passage.match(/\s\d{1,3}\s+(?=[A-Z])/g) || []).length;
+  const digits = (passage.match(/\d/g) || []).length;
+  // Mostly numbers is a financial table, not prose describing a legal matter.
+  return itemRefs >= 3 || pageRefs >= 8 || digits / passage.length > 0.12;
+}
 const MAX_PASSAGES_PER_TOPIC = 2;
 const MAX_TOTAL_CHARS = 18000;
 
@@ -412,6 +430,7 @@ export function searchAnnualReport(text, topics) {
         const start = Math.max(0, match.index - WINDOW);
         const end = Math.min(text.length, match.index + keyword.length + WINDOW);
         if (used.some(([a, b]) => start < b && end > a)) continue;
+        if (looksLikeContents(text.slice(start, end))) continue;
         if (total + (end - start) > MAX_TOTAL_CHARS) break;
         used.push([start, end]);
         total += end - start;

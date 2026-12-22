@@ -26,7 +26,7 @@ const OPPORTUNITY_BATCH_SIZE = 2;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 8;
+const PROMPT_VERSION = 9;
 // Parallel AI calls are capped (a burst of large requests risks rate limits),
 // and a deadline stops new calls before the function's time budget runs out.
 const JUDGE_CONCURRENCY = 4;
@@ -423,6 +423,7 @@ function describeCandidate(c, context) {
     if (report.business) lines.push(`Annual report (10-K filed ${report.filedDate}) - Item 1, Business: ${report.business}`);
     if (report.risks) lines.push(`Annual report - Item 1A, Risk Factors (opening): ${report.risks}`);
     if (report.mdna) lines.push(`Annual report - Item 7, Management's Discussion and Analysis (opening): ${report.mdna}`);
+    if (report.missing?.length) lines.push(`Annual report sections that could not be located in the filing: ${report.missing.join('; ')}.`);
   }
   const targeted = context.targeted?.[c.symbol];
   if (targeted) {
@@ -462,8 +463,9 @@ const OPPORTUNITY_SCHEMA = {
           bear: { type: 'string' },
           decision: { type: 'string', enum: ['buy_now', 'wait_for_better_price', 'pass'] },
           decisionReason: { type: 'string' },
+          dataGaps: { type: 'array', items: { type: 'string' } },
         },
-        required: ['symbol', 'keep', 'thesis', 'business', 'moat', 'bull', 'bear', 'decision', 'decisionReason'],
+        required: ['symbol', 'keep', 'thesis', 'business', 'moat', 'bull', 'bear', 'decision', 'decisionReason', 'dataGaps'],
         additionalProperties: false,
       },
     },
@@ -515,6 +517,7 @@ For every candidate (kept or not) fill in:
 - bear: the best honest case against it - 3 to 5 sentences on what could go wrong and the reasons not to buy: the real risks to the moat, to earnings durability, to the balance sheet, or to the price. Do not soften it; it should be what a skeptical partner would say.
 - decision: the call Buffett and Munger would make today with real money. "buy_now" means they would put capital to work at the current price. "wait_for_better_price" means a business they would love to own but the price does not yet give the margin of safety they would demand. "pass" means they would not buy at any reasonable price (outside their circle, no durable moat, poor management or earnings quality). Set keep to true ONLY when decision is "buy_now"; there is no middle ground to display.
 - decisionReason: 2-3 sentences explaining that decision in plain language - why they would or would not act at today's price, what they would be paying for versus what the business is worth, and (for a buy) what would make them wrong.
+- dataGaps: a list of short plain-language strings (an empty list if none) naming every gap or weakness in the information you were given that could change the decision - a missing or stale ten-year record, a 10-K section that was not provided, a targeted search that returned nothing useful (for example only a table of contents), no combined-ratio or reserve-development figures for an insurer, headlines you could not check against the filing. Be specific about what is missing and why it matters for this stock; do not pad the list with trivia.
 Base everything on the data provided; do not invent facts, figures, or events.`;
 
 const OVERVALUED_INSTRUCTIONS = `You are evaluating stocks the way Warren Buffett and Charlie Munger would, specifically looking for ones that currently look overvalued - priced for perfection, or priced well above what the business's actual quality and growth can justify, considering recent headlines as well as the fundamentals.
@@ -597,9 +600,34 @@ function fingerprint(c, context, mode) {
 // needs - kept separate from the verdict so results can be re-assembled later
 // (when verdicts arrive from the scheduled Claude session) without redoing
 // any of the data gathering.
+function dataGapsFor(c, context) {
+  const gaps = [];
+  const assessment = context.assessments?.[c.symbol];
+  const history = assessment?.history;
+  if (!assessment?.available) {
+    gaps.push(
+      assessment?.unreliable
+        ? 'The ten-year SEC record conflicted with current earnings, so it was not used.'
+        : 'No ten-year SEC financial record was available.',
+    );
+  } else {
+    if (history.yearCount < 8) gaps.push(`Only ${history.yearCount} years of SEC financial history were available.`);
+    if (Number(history.lastYear) < new Date().getFullYear() - 2) {
+      gaps.push(`The SEC financial record ends in ${history.lastYear}, so it may be out of date.`);
+    }
+  }
+  const report = context.reports?.[c.symbol];
+  if (!report) gaps.push('The latest 10-K could not be read.');
+  else if (report.missing?.length) gaps.push(`10-K sections that could not be located: ${report.missing.join('; ')}.`);
+  if (!context.earningsMap?.[c.symbol]) gaps.push("The company's latest earnings release was not found.");
+  if (!(context.newsMap?.[c.symbol] || []).length) gaps.push('No recent company-specific headlines were found.');
+  return gaps;
+}
+
 function metaFor(c, context) {
   const assessment = context.assessments?.[c.symbol];
   return {
+    dataGaps: dataGapsFor(c, context),
     symbol: c.symbol,
     name: c.name,
     sector: c.sector,
@@ -643,6 +671,7 @@ function itemFromVerdict(meta, verdict, mode) {
     historyYears: meta.historyYears,
     medianRoe: meta.medianRoe,
     industry: meta.industry,
+    dataGaps: [...new Set([...(meta.dataGaps || []), ...(Array.isArray(verdict.dataGaps) ? verdict.dataGaps : [])])],
   };
 }
 
@@ -901,6 +930,7 @@ export function getJudgeInstructions() {
       fields: {
         symbol: 'string', keep: 'boolean', thesis: 'string', business: 'string', moat: 'string',
         bull: 'string', bear: 'string', decision: 'buy_now | wait_for_better_price | pass', decisionReason: 'string',
+        dataGaps: 'array of strings (empty if none)',
       },
     },
     overvalued: {
@@ -928,6 +958,7 @@ const DECISIONS = ['buy_now', 'wait_for_better_price', 'pass'];
 function validVerdict(v) {
   if (!v || typeof v.symbol !== 'string' || typeof v.keep !== 'boolean' || typeof v.thesis !== 'string') return false;
   if (v.mode === 'opportunity') {
+    if (v.dataGaps != null && !(Array.isArray(v.dataGaps) && v.dataGaps.every((g) => typeof g === 'string'))) return false;
     return ['business', 'moat', 'bull', 'bear', 'decisionReason'].every((k) => typeof v[k] === 'string') && DECISIONS.includes(v.decision);
   }
   return v.mode === 'overvalued';

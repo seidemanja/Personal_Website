@@ -628,6 +628,16 @@ function ValuationDetail({ info }) {
           <p>{info.bear}</p>
         </div>
       ) : null}
+      {isOpportunity && info.dataGaps?.length ? (
+        <div className={styles.gapBox}>
+          <h4 className={styles.valuationDetailHeading}>Gaps in the data behind this recommendation</h4>
+          <ul>
+            {info.dataGaps.map((gap) => (
+              <li key={gap}>{gap}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {isOpportunity ? (
         <p className={styles.muted}>
           {info.profitableYears != null && info.historyYears
@@ -2204,6 +2214,11 @@ export default function StockTrackerPage() {
                   {item.decisionReason ? (
                     <p className={styles.valuationDecision}>
                       <strong>Would they buy now? Yes.</strong> {item.decisionReason}
+                    </p>
+                  ) : null}
+                  {item.dataGaps?.length ? (
+                    <p className={styles.gapNote}>
+                      ⚠ {item.dataGaps.length} data gap{item.dataGaps.length === 1 ? '' : 's'} - open for details
                     </p>
                   ) : null}
                   <span className={styles.valuationMore}>View bull &amp; bear case →</span>
