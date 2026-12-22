@@ -26,7 +26,7 @@ const OPPORTUNITY_BATCH_SIZE = 2;
 const OVERVALUED_BATCH_SIZE = 8;
 // Bump when the judging instructions change materially, so cached verdicts
 // made under the old instructions aren't reused.
-const PROMPT_VERSION = 6;
+const PROMPT_VERSION = 7;
 // Parallel AI calls are capped (a burst of large requests risks rate limits),
 // and a deadline stops new calls before the function's time budget runs out.
 const JUDGE_CONCURRENCY = 4;
@@ -593,6 +593,59 @@ function fingerprint(c, context, mode) {
   return `${PROMPT_VERSION}|${mode}|${release?.filedDate || 'none'}|${context.reports?.[c.symbol]?.filedDate || 'none'}|${priceBucket}`;
 }
 
+// The plain, storable facts about a shortlisted company that the final card
+// needs - kept separate from the verdict so results can be re-assembled later
+// (when verdicts arrive from the scheduled Claude session) without redoing
+// any of the data gathering.
+function metaFor(c, context) {
+  const assessment = context.assessments?.[c.symbol];
+  return {
+    symbol: c.symbol,
+    name: c.name,
+    sector: c.sector,
+    price: c.price,
+    targetMeanPrice: c.targetMeanPrice,
+    trailingPE: c.trailingPE,
+    roe: c.roe,
+    marginOfSafety: assessment?.marginOfSafety ?? null,
+    profitableYears: assessment?.history?.profitableYears ?? null,
+    historyYears: assessment?.history?.yearCount ?? null,
+    medianRoe: assessment?.history?.medianRoe ?? null,
+    industry: context.profiles?.[c.symbol]?.industry ?? null,
+  };
+}
+
+function itemFromVerdict(meta, verdict, mode) {
+  if (!verdict?.keep) return null;
+  if (mode === 'opportunity' && verdict.decision && verdict.decision !== 'buy_now') return null;
+  const base = {
+    symbol: meta.symbol,
+    name: meta.name,
+    sector: meta.sector,
+    price: meta.price,
+    targetMeanPrice: meta.targetMeanPrice,
+    trailingPE: meta.trailingPE,
+    roe: meta.roe,
+    thesis: verdict.thesis,
+    analyzedAt: verdict.at,
+  };
+  if (mode !== 'opportunity') return base;
+  return {
+    ...base,
+    business: verdict.business,
+    moat: verdict.moat,
+    bull: verdict.bull,
+    bear: verdict.bear,
+    decision: verdict.decision || 'buy_now',
+    decisionReason: verdict.decisionReason || null,
+    marginOfSafety: meta.marginOfSafety,
+    profitableYears: meta.profitableYears,
+    historyYears: meta.historyYears,
+    medianRoe: meta.medianRoe,
+    industry: meta.industry,
+  };
+}
+
 // Judges every candidate and returns { items, failed, errors }. Candidates
 // whose batch failed fall back to their last verdict if there is one (and
 // count as failed so the status banner can say so) rather than silently
@@ -672,38 +725,7 @@ async function runJudgment(candidates, context, mode, verdictCache, startedAt) {
   }
 
   const items = candidates
-    .map((c) => {
-      const verdict = verdictBySymbol.get(c.symbol);
-      if (!verdict?.keep) return null;
-      if (mode === 'opportunity' && verdict.decision && verdict.decision !== 'buy_now') return null;
-      const assessment = context.assessments?.[c.symbol];
-      return {
-        symbol: c.symbol,
-        name: c.name,
-        sector: c.sector,
-        price: c.price,
-        targetMeanPrice: c.targetMeanPrice,
-        trailingPE: c.trailingPE,
-        roe: c.roe,
-        thesis: verdict.thesis,
-        ...(mode === 'opportunity'
-          ? {
-              business: verdict.business,
-              moat: verdict.moat,
-              bull: verdict.bull,
-              bear: verdict.bear,
-              decision: verdict.decision || 'buy_now',
-              decisionReason: verdict.decisionReason || null,
-              marginOfSafety: assessment?.marginOfSafety ?? null,
-              profitableYears: assessment?.history?.profitableYears ?? null,
-              historyYears: assessment?.history?.yearCount ?? null,
-              medianRoe: assessment?.history?.medianRoe ?? null,
-              industry: context.profiles?.[c.symbol]?.industry ?? null,
-            }
-          : {}),
-        analyzedAt: verdict.at,
-      };
-    })
+    .map((c) => itemFromVerdict(metaFor(c, context), verdictBySymbol.get(c.symbol), mode))
     .filter(Boolean);
 
   return { items, failed, reused, errors };
@@ -806,6 +828,153 @@ async function buildTargetedSearch(candidates, newsMap, earningsMap, profiles) {
   return targeted;
 }
 
+// ---------------------------------------------------------------------------
+// Judging by an external Claude session (the default)
+//
+// The site does all the free data work and leaves "judgment packets" - the
+// full text each candidate would be judged on - for a scheduled Claude session
+// to fetch, judge using the same instructions, and send back. That keeps the
+// OpenAI API out of the daily run. Set VALUATION_JUDGE=openai to have the
+// server judge with OpenAI itself instead.
+// ---------------------------------------------------------------------------
+
+const PACKET_INDEX_KEY = 'stocks:sp500:packets:index:v1';
+const SHORTLIST_META_KEY = 'stocks:sp500:shortlistMeta:v1';
+const packetKey = (mode, symbol) => `stocks:sp500:packet:v1:${mode}:${symbol}`;
+
+function judgeMode() {
+  return process.env.VALUATION_JUDGE === 'openai' ? 'openai' : 'external';
+}
+
+function isFresh(verdict, fingerprintValue, now) {
+  return Boolean(verdict && verdict.fingerprint === fingerprintValue && now - verdict.at < VERDICT_MAX_AGE_MS);
+}
+
+// Figures out which candidates need a new judgment, does the extra research
+// for those only, and stores their packets.
+async function prepareExternalJudgment(sets, verdictCache) {
+  const now = Date.now();
+  const entries = [];
+  const metaByMode = { opportunity: [], overvalued: [] };
+
+  for (const { mode, candidates, context } of sets) {
+    const pending = [];
+    for (const c of candidates) {
+      metaByMode[mode].push(metaFor(c, context));
+      if (!isFresh(verdictCache[`${mode}:${c.symbol}`], fingerprint(c, context, mode), now)) pending.push(c);
+    }
+    if (pending.length && context.enrich) await context.enrich(pending);
+    await Promise.all(
+      pending.map(async (c) => {
+        const packet = {
+          symbol: c.symbol,
+          mode,
+          fingerprint: fingerprint(c, context, mode),
+          text: describeCandidate(c, context),
+        };
+        entries.push({ symbol: c.symbol, mode, fingerprint: packet.fingerprint });
+        await kvSet(packetKey(mode, c.symbol), packet);
+      }),
+    );
+  }
+
+  await kvSet(PACKET_INDEX_KEY, { builtAt: now, entries });
+  await kvSet(SHORTLIST_META_KEY, metaByMode);
+  return { pendingCount: entries.length, metaByMode };
+}
+
+function assembleItems(metaByMode, verdictCache) {
+  const items = (mode) =>
+    (metaByMode[mode] || []).map((meta) => itemFromVerdict(meta, verdictCache[`${mode}:${meta.symbol}`], mode)).filter(Boolean);
+  return { opportunities: items('opportunity'), overvalued: items('overvalued') };
+}
+
+function pendingEntries(index, verdictCache) {
+  const now = Date.now();
+  return (index?.entries || []).filter((e) => !isFresh(verdictCache[`${e.mode}:${e.symbol}`], e.fingerprint, now));
+}
+
+export function getJudgeInstructions() {
+  return {
+    opportunity: {
+      instructions: OPPORTUNITY_INSTRUCTIONS,
+      fields: {
+        symbol: 'string', keep: 'boolean', thesis: 'string', business: 'string', moat: 'string',
+        bull: 'string', bear: 'string', decision: 'buy_now | wait_for_better_price | pass', decisionReason: 'string',
+      },
+    },
+    overvalued: {
+      instructions: OVERVALUED_INSTRUCTIONS,
+      fields: { symbol: 'string', keep: 'boolean', thesis: 'string' },
+    },
+  };
+}
+
+// The next candidates waiting for a judgment (opportunities first).
+export async function getJudgmentPackets(limit = 3) {
+  const [index, verdictCache] = await Promise.all([
+    kvGet(PACKET_INDEX_KEY).catch(() => null),
+    kvGet(VERDICTS_KEY).then((v) => v || {}).catch(() => ({})),
+  ]);
+  const pending = pendingEntries(index, verdictCache).sort((a, b) => (a.mode === b.mode ? 0 : a.mode === 'opportunity' ? -1 : 1));
+  const packets = (
+    await Promise.all(pending.slice(0, limit).map((e) => kvGet(packetKey(e.mode, e.symbol)).catch(() => null)))
+  ).filter(Boolean);
+  return { pendingTotal: pending.length, builtAt: index?.builtAt || null, packets, ...getJudgeInstructions() };
+}
+
+const DECISIONS = ['buy_now', 'wait_for_better_price', 'pass'];
+
+function validVerdict(v) {
+  if (!v || typeof v.symbol !== 'string' || typeof v.keep !== 'boolean' || typeof v.thesis !== 'string') return false;
+  if (v.mode === 'opportunity') {
+    return ['business', 'moat', 'bull', 'bear', 'decisionReason'].every((k) => typeof v[k] === 'string') && DECISIONS.includes(v.decision);
+  }
+  return v.mode === 'overvalued';
+}
+
+// Accepts verdicts from the scheduled Claude session. A verdict is only taken
+// if it answers the packet currently waiting (same fingerprint) - so a late or
+// stale answer can never overwrite a newer judgment.
+export async function submitVerdicts(verdicts) {
+  if (!Array.isArray(verdicts) || !verdicts.length) throw new Error('No verdicts supplied');
+  const [index, verdictCache, metaByMode] = await Promise.all([
+    kvGet(PACKET_INDEX_KEY).catch(() => null),
+    kvGet(VERDICTS_KEY).then((v) => v || {}).catch(() => ({})),
+    kvGet(SHORTLIST_META_KEY).catch(() => null),
+  ]);
+  if (!index || !metaByMode) throw new Error('No scan is waiting for judgments');
+
+  const expected = new Map((index.entries || []).map((e) => [`${e.mode}:${e.symbol}`, e.fingerprint]));
+  const now = Date.now();
+  let accepted = 0;
+  const rejected = [];
+
+  for (const v of verdicts) {
+    const key = `${v?.mode}:${v?.symbol}`;
+    if (!validVerdict(v)) {
+      rejected.push(`${key}: malformed`);
+    } else if (!expected.has(key)) {
+      rejected.push(`${key}: not a current candidate`);
+    } else if (expected.get(key) !== v.fingerprint) {
+      rejected.push(`${key}: stale packet`);
+    } else {
+      const { mode, ...rest } = v;
+      verdictCache[key] = { ...rest, at: now };
+      accepted += 1;
+    }
+  }
+
+  if (accepted) await kvSet(VERDICTS_KEY, verdictCache);
+  const { opportunities, overvalued } = assembleItems(metaByMode, verdictCache);
+  const pendingJudgmentCount = pendingEntries(index, verdictCache).length;
+  await recordAttempt({
+    ...(accepted ? { opportunities, overvalued, judgedAt: now } : {}),
+    pendingJudgmentCount,
+  });
+  return { accepted, rejected, pendingJudgmentCount };
+}
+
 // Records that a rebuild attempt happened, succeeded or not, without ever
 // erasing the last good result - so a failure is always visible (via
 // lastAttemptError and lastAttemptAt outrunning generatedAt) instead of
@@ -867,22 +1036,7 @@ export async function rebuildValuations() {
       Object.assign(context.targeted, await buildTargetedSearch(toJudge, newsMap, earningsMap, profiles));
     };
 
-    const [opportunityResult, overvaluedResult] = await Promise.all([
-      runJudgment(opportunities, context, 'opportunity', verdictCache, startedAt),
-      runJudgment(
-        overvalued,
-        { ...context, assessments: null, reports: null, targeted: null, enrich: null },
-        'overvalued',
-        verdictCache,
-        startedAt,
-      ),
-    ]);
-
-    await kvSet(VERDICTS_KEY, verdictCache).catch(() => {});
-
-    return await recordAttempt({
-      opportunities: opportunityResult.items,
-      overvalued: overvaluedResult.items,
+    const common = {
       universeSize: universe.length,
       coveredCount: Object.keys(fundamentals).length,
       refreshedCount,
@@ -890,12 +1044,49 @@ export async function rebuildValuations() {
       shortlistedCount: stageOneOpportunities.length,
       historyRejectedCount: gateRejections.length,
       historyRejections: gateRejections.slice(0, 40),
-      judgmentFailedCount: opportunityResult.failed + overvaluedResult.failed,
-      judgmentErrors: [...opportunityResult.errors, ...overvaluedResult.errors].slice(0, 4),
       runSeconds: Math.round((Date.now() - startedAt) / 1000),
-      verdictsReusedCount: opportunityResult.reused + overvaluedResult.reused,
       generatedAt: Date.now(),
       lastAttemptError: null,
+    };
+    const overvaluedContext = { ...context, assessments: null, reports: null, targeted: null, enrich: null };
+
+    if (judgeMode() === 'external') {
+      const { pendingCount, metaByMode } = await prepareExternalJudgment(
+        [
+          { mode: 'opportunity', candidates: opportunities, context },
+          { mode: 'overvalued', candidates: overvalued, context: overvaluedContext },
+        ],
+        verdictCache,
+      );
+      const assembled = assembleItems(metaByMode, verdictCache);
+      return await recordAttempt({
+        ...assembled,
+        ...common,
+        runSeconds: Math.round((Date.now() - startedAt) / 1000),
+        pendingJudgmentCount: pendingCount,
+        judgmentFailedCount: 0,
+        judgmentErrors: [],
+        judgeMode: 'external',
+      });
+    }
+
+    const [opportunityResult, overvaluedResult] = await Promise.all([
+      runJudgment(opportunities, context, 'opportunity', verdictCache, startedAt),
+      runJudgment(overvalued, overvaluedContext, 'overvalued', verdictCache, startedAt),
+    ]);
+
+    await kvSet(VERDICTS_KEY, verdictCache).catch(() => {});
+
+    return await recordAttempt({
+      opportunities: opportunityResult.items,
+      overvalued: overvaluedResult.items,
+      ...common,
+      runSeconds: Math.round((Date.now() - startedAt) / 1000),
+      judgmentFailedCount: opportunityResult.failed + overvaluedResult.failed,
+      judgmentErrors: [...opportunityResult.errors, ...overvaluedResult.errors].slice(0, 4),
+      verdictsReusedCount: opportunityResult.reused + overvaluedResult.reused,
+      pendingJudgmentCount: 0,
+      judgeMode: 'openai',
     });
   } catch (error) {
     await recordAttempt({ lastAttemptError: error instanceof Error ? error.message : String(error) });

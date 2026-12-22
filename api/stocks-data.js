@@ -1,6 +1,6 @@
 import { requireSession } from './_stocksAuth.js';
 import { kvGet, kvSet, kvConfigured } from './_kv.js';
-import { getValuations, rebuildValuations } from './_valuationScreen.js';
+import { getValuations, rebuildValuations, getJudgmentPackets, submitVerdicts } from './_valuationScreen.js';
 
 // Single-user app - one fixed key holds the whole "lists" blob.
 const STORAGE_KEY = 'stocks:lists:v1';
@@ -39,6 +39,29 @@ export default async function handler(request, response) {
         error: 'Valuation rebuild failed',
         message: error instanceof Error ? error.message : undefined,
       });
+    }
+  }
+
+  // The scheduled Claude session picks up candidates waiting for judgment and
+  // sends its verdicts back - same secret as the cron, no browser session.
+  if (request.query.judgmentPackets) {
+    if (!isAuthorizedCron(request)) return response.status(401).json({ error: 'Unauthorized' });
+    try {
+      const limit = Math.min(Math.max(Number(request.query.limit) || 3, 1), 5);
+      return response.status(200).json(await getJudgmentPackets(limit));
+    } catch (error) {
+      return response.status(502).json({ error: 'Could not load packets', message: error instanceof Error ? error.message : undefined });
+    }
+  }
+
+  if (request.query.submitVerdicts) {
+    if (!isAuthorizedCron(request)) return response.status(401).json({ error: 'Unauthorized' });
+    if (request.method !== 'POST') return response.status(405).json({ error: 'POST required' });
+    try {
+      const body = await readJsonBody(request);
+      return response.status(200).json({ ok: true, ...(await submitVerdicts(body?.verdicts)) });
+    } catch (error) {
+      return response.status(400).json({ error: 'Could not store verdicts', message: error instanceof Error ? error.message : undefined });
     }
   }
 

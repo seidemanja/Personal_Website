@@ -542,6 +542,15 @@ function getValuationWarnings(valuations) {
       });
     }
   }
+  if (valuations.pendingJudgmentCount > 0) {
+    const waiting = `${valuations.pendingJudgmentCount} candidate${valuations.pendingJudgmentCount === 1 ? ' is' : 's are'} waiting for the daily AI analysis`;
+    const judgedAt = valuations.judgedAt;
+    const overdue = !judgedAt || Date.now() - judgedAt > 36 * 3600000;
+    warnings.push({
+      level: overdue ? 'error' : 'warn',
+      text: `${waiting}; until it runs, those show their last verdict (or none).${judgedAt ? ` Last analysis ${formatAge(judgedAt)}.` : ' No analysis has been received yet.'}`,
+    });
+  }
   if (valuations.judgmentFailedCount > 0) {
     warnings.push({
       level: 'warn',
