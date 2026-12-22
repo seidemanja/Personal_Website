@@ -1909,7 +1909,8 @@ export default function StockTrackerPage() {
           <p className={styles.muted}>
             The handful of AI developments that actually matter - major model
             releases, big funding or acquisition news, and significant
-            regulatory moves, from the last 48 hours.
+            regulatory moves - from major labs, tech outlets, and AI
+            newsletters/commentators.
           </p>
           {aiNewsDigest?.length ? (
             <ul className={styles.digestList}>
@@ -1927,10 +1928,14 @@ export default function StockTrackerPage() {
         <div className={styles.section}>
           <h2 className={styles.newsSectionHeading}>All AI Headlines</h2>
           <p className={styles.muted}>
-            From The Verge, Ars Technica, Wired, and MIT Technology Review -
-            last 48 hours.
+            From major AI labs and tech outlets (The Verge, Ars Technica,
+            Wired, OpenAI, Google AI, MIT Technology Review, Meta, Microsoft)
+            and well-known AI newsletters/commentators (Rowan Cheung, Ben's
+            Bites, TLDR AI, Jack Clark, Latent Space, Simon Willison, Sam
+            Altman, Zvi Mowshowitz, Gary Marcus, Ethan Mollick) - recency
+            varies by how often each one actually posts.
           </p>
-          <NewsFeed articles={aiNewsArticles} emptyText="No AI headlines in the last 48 hours." />
+          <NewsFeed articles={aiNewsArticles} emptyText="No recent AI headlines found." />
         </div>
       ) : null}
 

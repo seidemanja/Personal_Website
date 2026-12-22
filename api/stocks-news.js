@@ -6,7 +6,7 @@ import { fetchAiNewsArticles } from './_aiNewsFeeds.js';
 import { resolveModel } from '../server/ai/modelConfig.js';
 
 const AI_NEWS_WINDOW_HOURS = 48;
-const MAX_AI_ARTICLES = 20;
+const MAX_AI_ARTICLES = 60;
 
 // The three major US indices - stories about broad market drivers (Fed moves,
 // jobs reports, inflation data, big index-wide rallies/selloffs) are reliably
